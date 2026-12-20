@@ -46,6 +46,7 @@ Run it directly:
 
 import argparse
 import errno
+import fnmatch
 import os
 import socket
 import stat as statmod
@@ -167,9 +168,7 @@ class Handle:
         # A named pipe on IPC$ (srvsvc) instead of a file; path is None then.
         self.pipe = None
         # Enumeration state. A directory listing is snapshotted at the first
-        # QUERY_DIRECTORY and walked across calls: re-reading the directory on
-        # every call would skip or repeat entries whenever anything changed
-        # underneath, which is how a listing silently loses a game.
+        # QUERY_DIRECTORY as (name, stat_result) pairs and walked across calls.
         self.listing = None
         self.cursor = 0
 
@@ -250,17 +249,8 @@ class Connection:
         return h
 
     def handle_from(self, raw_file_id):
-        """The Handle a 16-byte FileId names.
-
-        Both halves are checked. A client that echoes a stale persistent id with
-        a fresh volatile one is confused about which file it has open, and
-        serving it whatever the volatile half points at would hand it the
-        contents of a different file under the name it thinks it asked for.
-        """
+        """The Handle a 16-byte FileId names."""
         if raw_file_id == wire.COMPOUND_FILE_ID and self.compound_file_id is not None:
-            # MS-SMB2 3.3.5.2.7.2: inside a related compound the all-ones FileId
-            # stands for the file the CREATE before it opened. libsmb2 sends
-            # every stat, unlink, rename and truncate this way.
             raw_file_id = self.compound_file_id
         persistent, volatile = struct.unpack("<QQ", raw_file_id)
         h = self.handles.get(volatile)
@@ -274,8 +264,7 @@ class Connection:
         self.handles.clear()
 
 
-# SESSION summary counters (--session-summary), one per console. A CREATE is
-# an open whether or not the path exists; a QUERY_DIRECTORY is a folder list.
+# SESSION summary counters (--session-summary), one per console.
 _SESSION_KINDS = {
     wire.CMD_CREATE: "open",
     wire.CMD_QUERY_DIRECTORY: "list",
@@ -283,9 +272,6 @@ _SESSION_KINDS = {
     wire.CMD_WRITE: "write",
     wire.CMD_CLOSE: "close",
 }
-# Failure statuses that are part of a normal exchange, not errors: a probe
-# for an optional file, the end of a file or of a listing, and the NTLM
-# challenge round-trip of SESSION_SETUP.
 _EXPECTED_STATUSES = {
     (wire.CMD_CREATE, wire.STATUS_OBJECT_NAME_NOT_FOUND),
     (wire.CMD_READ, wire.STATUS_END_OF_FILE),
@@ -295,22 +281,18 @@ _EXPECTED_STATUSES = {
 
 
 class Smb2Server:
-    # Optional launcher.session_stats.SessionStats (--session-summary): one
-    # counter update per request, summarised per console when it goes quiet.
     session_stats = None
 
     def __init__(self, shares, authenticator, ceiling=wire.CEILING_SMB2,
                  read_only=False, server_name="PS2SERVERS", domain="WORKGROUP"):
-        # Share names are matched without regard to case (share_named), so two
-        # names that differ only by case would make the choice between two
-        # directories depend on configuration order. Refuse that up front.
         folded = {}
-        for name in shares:
-            other = folded.setdefault(name.casefold(), name)
-            if other != name:
-                raise ValueError("share names %r and %r differ only by case"
-                                 % (other, name))
+        for name, share in shares.items():
+            key = name.casefold()
+            if key in folded:
+                raise ValueError("share names differ only by case for %r" % name)
+            folded[key] = share
         self.shares = shares
+        self._shares_folded = folded
         self.auth = authenticator
         self.ceiling = ceiling
         self.read_only = read_only
@@ -320,40 +302,44 @@ class Smb2Server:
         self.start_time = wire.to_filetime(time.time())
         self.sock = None
         self._stop = threading.Event()
+        self._conns = set()
+        self._conns_lock = threading.Lock()
+
+    def register_conn(self, conn):
+        with self._conns_lock:
+            self._conns.add(conn)
+
+    def unregister_conn(self, conn):
+        with self._conns_lock:
+            self._conns.discard(conn)
 
     # -- lifecycle --------------------------------------------------------- #
-    def listen(self, bind, port, backlog=8):
+    def listen(self, bind, port, backlog=16):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((bind, port))
             sock.listen(backlog)
         except BaseException:
-            sock.close()  # A failed 445 attempt must not leak a socket on retry.
+            sock.close()
             raise
         self.sock = sock
         return sock.getsockname()[1]
 
     def serve_forever(self, poll_seconds=1.0):
-        # A timeout lets a stop request (Ctrl+C, or the launcher's Stop on
-        # Windows) land in the main thread while nobody connects. Accepted
-        # sockets are still blocking: Python resets them when the default
-        # timeout is None.
         self.sock.settimeout(poll_seconds)
         next_expiry = time.monotonic() + 10.0
         while not self._stop.is_set():
             try:
                 client, peer = self.sock.accept()
             except socket.timeout:
-                # Not `continue` in the handler: see smbserver_opl.py (a
-                # Ctrl+C landing there escapes the caller's try on 3.12).
                 client = None
             except OSError:
                 if self._stop.is_set():
                     return
                 raise
             if self.session_stats is not None and time.monotonic() >= next_expiry:
-                self.session_stats.expire()  # consoles quiet for a minute get their line
+                self.session_stats.expire()
                 next_expiry = time.monotonic() + 10.0
             if client is None:
                 continue
@@ -364,8 +350,6 @@ class Smb2Server:
     def stop(self):
         self._stop.set()
         if self.sock is not None:
-            # On Linux, close() alone does not wake a thread blocked in
-            # accept(); shutdown() does (accept fails with EINVAL).
             try:
                 self.sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -374,8 +358,20 @@ class Smb2Server:
                 self.sock.close()
             except OSError:
                 pass
+        with self._conns_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            try:
+                conn.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.sock.close()
+            except OSError:
+                pass
         if self.session_stats is not None:
-            self.session_stats.stop()  # one final SESSION line per console
+            self.session_stats.stop()
 
     def _session_record(self, conn, kind, count=1):
         stats = self.session_stats
@@ -383,15 +379,19 @@ class Smb2Server:
             stats.record(conn.peer[0], kind, count)
 
     def _serve_client(self, sock, peer, first=None):
-        # first: a message already read off this socket by another server on
-        # the same port (the SMBv1 server hands over SMB2 connections). That
-        # server already counted the connection in the session summary.
         conn = Connection(self, sock, peer)
+        self.register_conn(conn)
         log("connect from", peer)
         if first is None:
             self._session_record(conn, "connections")
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            # Larger socket buffers improve throughput on sequential ISO reads/writes
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+            except OSError:
+                pass
             if first is not None:
                 self._dispatch_all(conn, first)
             while not self._stop.is_set() and not conn.terminate:
@@ -406,11 +406,10 @@ class Smb2Server:
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
             log("client", peer, "went away")
         except OSError as e:
-            # A reset or a broken pipe is a console switching off, which is
-            # normal; any other socket error is counted.
             self._session_record(conn, "errors")
             log("connection error from", peer, e)
         finally:
+            self.unregister_conn(conn)
             conn.close_all()
             try:
                 sock.close()
@@ -420,17 +419,11 @@ class Smb2Server:
 
     # -- dispatch ---------------------------------------------------------- #
     def _dispatch_all(self, conn, msg):
-        """Handle one message, or every message in a compound one.
-
-        A client is entitled to chain requests with NextCommand and expects the
-        replies chained the same way. Answering only the first is why a compound
-        CREATE/QUERY_INFO/CLOSE -- which is how Explorer opens a file -- would
-        appear to hang.
-        """
+        """Handle one message, or every message in a compound one."""
         replies = []
         offset = 0
         conn.compound_file_id = None
-        prev = None                     # (header, status) of the request before
+        prev = None
         while offset < len(msg):
             hdr = wire.parse_header(msg[offset:])
             if hdr is None:
@@ -441,9 +434,6 @@ class Smb2Server:
             body = msg[offset + wire.HEADER_SIZE:end]
             related = bool(hdr.flags & wire.FLAG_RELATED) and prev is not None
             if related:
-                # A related request inherits the session and tree of the one
-                # before it, and fails with that one's status if it failed:
-                # the file it would act on was never opened.
                 if hdr.session_id == 0xFFFFFFFFFFFFFFFF:
                     hdr.session_id = prev[0].session_id
                 if hdr.tree_id == 0xFFFFFFFF:
@@ -462,8 +452,6 @@ class Smb2Server:
                 hdr.tree_id = tree_id
             prev = (hdr, status)
             grant = self._grant_credits(conn, hdr)
-            # A CANCEL is answered with silence. Replying to one is itself a
-            # protocol error, so "no reply" has to be representable.
             if status is not None:
                 replies.append((hdr, status, reply_body, tree_id, grant))
             if not hdr.next_command:
@@ -471,7 +459,7 @@ class Smb2Server:
             offset = end
         conn.compound_file_id = None
 
-        out = b""
+        out = bytearray()
         for i, (hdr, status, reply_body, tree_id, grant) in enumerate(replies):
             last = i == len(replies) - 1
             padded = reply_body
@@ -479,7 +467,8 @@ class Smb2Server:
             if not last:
                 total = wire.HEADER_SIZE + len(reply_body)
                 aligned = (total + 7) & ~7
-                padded = reply_body + b"\x00" * (aligned - total)
+                if aligned > total:
+                    padded = reply_body + b"\x00" * (aligned - total)
                 next_command = aligned
             flags = wire.FLAG_RELATED if (i and hdr.flags & wire.FLAG_RELATED) else 0
             sign = self._should_sign(conn, hdr, status)
@@ -492,30 +481,16 @@ class Smb2Server:
                 credits=grant, flags=flags,
                 next_command=next_command) + padded
             if sign:
-                # Each message of a compound is signed on its own, over its
-                # header, body and the padding up to NextCommand.
                 piece = smb2_crypto.signed(conn.signing_key, conn.dialect, piece)
-            out += piece
+            out.extend(piece)
         if out:
-            wire.send_msg(conn.sock, out)
-            # Count served bytes only once the reply left: a send that raised
-            # did not serve anything. A READ reply is a 16-byte body + data.
+            wire.send_msg(conn.sock, bytes(out))
             for hdr, status, reply_body, _tree_id, _grant in replies:
                 if hdr.command == wire.CMD_READ and status == wire.STATUS_SUCCESS:
                     self._session_record(conn, "bytes", len(reply_body) - 16)
 
     def _not_smb2(self, conn, msg):
-        """A first frame that is not SMB2 (MS-SMB2 3.3.5.3.1).
-
-        Windows (and macOS) open with an SMB1-framed SMB_COM_NEGOTIATE that
-        lists "SMB 2.???" and "SMB 2.002" among the dialects. The answer is
-        an SMB2 NEGOTIATE response: dialect 0x02FF ("send a real SMB2
-        NEGOTIATE") when the wildcard was offered, 2.0.2 when only that was.
-        Leaving it unanswered is why Windows Explorer spent 100 seconds and
-        five connections before giving up with "network name is no longer
-        available". A client offering no SMB2 dialect at all speaks SMB1
-        only, which is the SMBv1 server's job.
-        """
+        """A first frame that is not SMB2 (MS-SMB2 3.3.5.3.1)."""
         dialects = smb1_negotiate_dialects(msg)
         if dialects is None:
             log("ignoring a frame that is not SMB2 from", conn.peer, msg[:8].hex())
@@ -536,23 +511,10 @@ class Smb2Server:
         wire.send_msg(conn.sock, out + negotiate_response(self, dialect))
 
     # -- signing ----------------------------------------------------------- #
-    # Requests that are legitimately unsigned on a session that signs: the
-    # ones that happen before a key exists, and CANCEL, which MS-SMB2 3.3.5.1
-    # exempts outright.
     _UNSIGNED_OK = frozenset((wire.CMD_NEGOTIATE, wire.CMD_SESSION_SETUP,
                               wire.CMD_CANCEL))
 
     def _signature_check(self, conn, hdr, message):
-        """A status to refuse `message` with, or None if it may be served.
-
-        A signed request is verified against the session's key; a bad
-        signature is a request from someone who does not hold the key, and it
-        is refused rather than served under the session's identity. An
-        unsigned request on a session whose client declared signing required
-        is refused the same way: MS-SMB2 3.3.5.2.4. A signed request on a
-        session with no key (open mode has no secret to sign with) cannot be
-        verified and is served as if unsigned.
-        """
         signed = bool(hdr.flags & wire.FLAG_SIGNED)
         if conn.signing_key is None:
             return None
@@ -567,33 +529,13 @@ class Smb2Server:
         return None
 
     def _should_sign(self, conn, hdr, status):
-        """Whether one reply is signed (MS-SMB2 3.3.4.1.1).
-
-        Yes when the session has a key and either the client required signing
-        or signed this very request. So a PS2 client, which never signs, gets
-        the bytes it always did, and Windows, which signs everything once it
-        has a key, gets every reply signed -- including the final
-        SESSION_SETUP, whose signature it checks before trusting the session.
-        The mid-exchange SESSION_SETUP (MORE_PROCESSING_REQUIRED) has no key
-        yet and is never signed.
-        """
         if conn.signing_key is None or status == wire.STATUS_MORE_PROCESSING_REQUIRED:
             return False
         return conn.signing_required or bool(hdr.flags & wire.FLAG_SIGNED)
 
-    # The most credits one client may hold at once. Enough for libsmb2 to keep
-    # a compound and a few large reads in flight; a client asks for what it
-    # wants and is never handed more than this in total.
     CREDIT_LIMIT = 512
 
     def _grant_credits(self, conn, hdr):
-        """Credits for this request's reply (MS-SMB2 3.3.1.2).
-
-        Always granting one kept a client at a balance of one forever. libsmb2
-        will not send a request it lacks the credits for, so its three-part
-        CREATE/QUERY_INFO/CLOSE compound -- every stat -- sat in its queue and
-        the PS2 browse driver hung there.
-        """
         if hdr.command != wire.CMD_NEGOTIATE:
             conn.credits = max(0, conn.credits - max(1, hdr.credit_charge))
         want = max(1, hdr.credits)
@@ -602,7 +544,6 @@ class Smb2Server:
         return grant
 
     def _handle(self, conn, hdr, body):
-        """(status, body, tree_id). status None means send nothing at all."""
         kind = _SESSION_KINDS.get(hdr.command)
         if kind is not None:
             self._session_record(conn, kind)
@@ -611,8 +552,6 @@ class Smb2Server:
                 and (hdr.command, status) not in _EXPECTED_STATUSES):
             self._session_record(conn, "errors")
         elif kind is None and self.session_stats is not None:
-            # ECHO, QUERY_INFO, FLUSH and the like count nothing, but a console
-            # sending only those is not idle, so keep its session alive.
             self.session_stats.touch(conn.peer[0])
         return status, reply_body, tree_id
 
@@ -623,8 +562,6 @@ class Smb2Server:
             return wire.STATUS_NOT_SUPPORTED, wire.error_body(), None
         try:
             result = handler(self, conn, hdr, body)
-            # TREE_CONNECT is the one handler that decides the header's TreeId,
-            # so handlers may return a third value to override it.
             if len(result) == 3:
                 return result
             status, reply_body = result
@@ -633,8 +570,6 @@ class Smb2Server:
             log(hdr, "->", e.detail)
             return e.status, wire.error_body(), None
         except PathError as e:
-            # The path guard already decided which refusal this is; carry its
-            # answer rather than flattening everything to ACCESS_DENIED.
             log(hdr, "-> path refused:", e)
             status = wire.STATUS_BY_NAME.get(
                 getattr(e, "status", ""), wire.STATUS_ACCESS_DENIED)
@@ -646,25 +581,16 @@ class Smb2Server:
                     wire.error_body(), None)
         except OSError as e:
             return _status_for_oserror(e), wire.error_body(), None
-        except Exception as e:                       # never take the server down
+        except Exception as e:
             note("internal error handling", hdr, "->", repr(e))
             return wire.STATUS_INVALID_PARAMETER, wire.error_body(), None
 
     def share_named(self, name):
-        """The share a TREE_CONNECT names, matched without regard to case.
-
-        Share names are case-insensitive in SMB. A console types its share name
-        into a settings screen, and Neutrino passes it through as given, so
-        "GAMES" on the PS2 and "games" in the launcher are the same share.
-        """
+        """Case-insensitive O(1) share lookup."""
         share = self.shares.get(name)
         if share is not None:
             return share
-        folded = name.casefold()
-        for key, candidate in self.shares.items():
-            if key.casefold() == folded:
-                return candidate
-        return None
+        return self._shares_folded.get(name.casefold())
 
     # -- guards ------------------------------------------------------------ #
     def _require_session(self, conn):
@@ -677,16 +603,13 @@ class Smb2Server:
         if share is None:
             raise Smb2Error(wire.STATUS_NETWORK_NAME_DELETED, "no such tree")
         if share is IPC_TREE and not ipc_ok:
-            # IPC$ holds pipes, not files: nothing that walks a directory or
-            # resolves a path may be handed it.
             raise Smb2Error(wire.STATUS_INVALID_DEVICE_REQUEST, "not served on IPC$")
         return share
 
     def share_list(self):
-        """(name, type, remark, path) for every share, IPC$ last, for srvsvc."""
         rows = [(name, srvsvc.STYPE_DISKTREE,
                  "read-only" if (self.read_only or share.read_only) else "",
-                 "")              # level 2 path: the host's folders are not advertised
+                 "")
                 for name, share in sorted(self.shares.items())]
         rows.append(("IPC$", srvsvc.STYPE_IPC | srvsvc.STYPE_SPECIAL, "Remote IPC", ""))
         return rows
@@ -698,26 +621,9 @@ class Smb2Server:
 
 
 def request_buffer(body, offset, length, what, least=wire.HEADER_SIZE):
-    """The slice a request declares, bounds-checked.
-
-    SMB2 offsets are measured from the start of the MESSAGE, header included, so
-    a valid one is never below 64. Subtracting the header from a smaller value
-    gives a negative index, and Python then slices from the END of the body
-    instead of failing -- so a WRITE with DataOffset 0 wrote whatever bytes
-    happened to be there, at the offset the client asked for, and reported
-    success. Everything the client sent is its own, so nothing leaks; what it
-    loses is the file it was writing to.
-
-    Bounds are checked once, here, rather than at each of the six call sites,
-    because five of them only ended in a confusing refusal and were therefore
-    easy to leave alone.
-    """
     if length == 0:
         return b""
     start = offset - wire.HEADER_SIZE
-    # `least` is the end of the request's own fixed structure. A buffer that
-    # starts before it overlaps the fields that describe it, which no client can
-    # have meant -- for WRITE it meant the file received the request header.
     if offset < least or start < 0 or length < 0 or start + length > len(body):
         raise Smb2Error(wire.STATUS_INVALID_PARAMETER,
                         "%s buffer offset %d length %d does not fit a %d-byte body"
@@ -764,10 +670,6 @@ def h_negotiate(srv, conn, hdr, body):
         offered_text = ", ".join("0x%04x" % d for d in offered)
         if (srv.ceiling < wire.DIALECT_300
                 and wire.pick_dialect(offered, wire.CEILING_SMB3) is not None):
-            # Said at normal volume, not only under -v: a client that speaks
-            # nothing below SMB 3.0 is a configuration problem the operator can
-            # fix in one click, and silence here looks like a dead server.
-            # Neutrino's SMB driver (usmb2) is such a client: it offers 3.0 only.
             note("%s offered only SMB 3.x (%s); this server is in SMBv2 mode. "
                  "Run the SMBv3 server for this client (Neutrino needs it)."
                  % (conn.peer[0], offered_text))
@@ -779,35 +681,31 @@ def h_negotiate(srv, conn, hdr, body):
 
 
 def negotiate_response(srv, dialect):
-    """The NEGOTIATE response body for `dialect` (MS-SMB2 2.2.4)."""
     token = spnego.neg_token_init()
     body_out = struct.pack(
         "<HHHH16sIIIIQQHHI",
-        65,                                     # StructureSize
-        wire.SECURITY_MODE_SIGNING_ENABLED,     # enabled, never required: see module docstring
+        65,
+        wire.SECURITY_MODE_SIGNING_ENABLED,
         dialect,
-        0,                                      # NegotiateContextCount (3.1.1 only)
+        0,
         srv.guid,
         wire.GLOBAL_CAP_LARGE_MTU,
         wire.MAX_TRANSACT, wire.MAX_READ, wire.MAX_WRITE,
         wire.to_filetime(time.time()),
         srv.start_time,
-        wire.HEADER_SIZE + 64,                  # SecurityBufferOffset
+        wire.HEADER_SIZE + 64,
         len(token),
-        0,                                      # NegotiateContextOffset
+        0,
     )
     return body_out + token
 
 
-# An SMB1-framed SMB_COM_NEGOTIATE (MS-CIFS 2.2.4.52): 32-byte header, then
-# WordCount, ByteCount and the dialect strings, each 0x02 + NUL-terminated.
 SMB1_MAGIC = b"\xffSMB"
 SMB1_COM_NEGOTIATE = 0x72
 SMB1_HEADER_SIZE = 32
 
 
 def smb1_negotiate_dialects(msg):
-    """The dialect strings of an SMB1 NEGOTIATE, or None if `msg` is not one."""
     if (len(msg) < SMB1_HEADER_SIZE + 3 or msg[:4] != SMB1_MAGIC
             or msg[4] != SMB1_COM_NEGOTIATE):
         return None
@@ -834,31 +732,16 @@ def h_session_setup(srv, conn, hdr, body):
     token = spnego.extract_ntlm(blob)
     if token is None:
         raise Smb2Error(wire.STATUS_LOGON_FAILURE, "no NTLMSSP token offered")
-    # Answer in the framing the client used. A client that sent bare NTLMSSP
-    # reads the CHALLENGE at the very start of the security buffer and has no
-    # DER parser; Neutrino's usmb2 is one, and it takes the TargetName and
-    # TargetInfo offsets from whatever bytes sit there. Wrapped in SPNEGO it
-    # reads DER as NTLMSSP and computes its proof over garbage.
     raw = spnego.is_raw_ntlmssp(blob)
 
     kind = spnego.message_type(token)
     if kind == spnego.NTLM_NEGOTIATE:
-        # Round one: hand back a challenge and ask for the proof. The challenge
-        # is kept per connection -- it is what the client's response is computed
-        # against, so a shared or reused one would let a captured response be
-        # replayed onto another connection.
         conn.challenge = server_challenge()
-        # A bare-NTLMSSP client gets only the two AV pairs MS-NLMP requires.
-        # usmb2 receives this reply and builds its AUTHENTICATE in one 512-byte
-        # buffer, and copies TargetInfo into it; the DNS pairs are optional
-        # and would only eat that room.
         chal = spnego.build_challenge(conn.challenge, srv.domain, srv.server_name,
                                       compact=raw,
                                       client_flags=spnego.negotiate_flags(token))
         conn.ntlm_negotiate = spnego.trim(token)
         conn.ntlm_challenge = chal
-        # A new login starts here, so the old one ends here: otherwise an
-        # unsigned round one would drop the key and leave the session open.
         conn.authenticated = False
         conn.signing_key = None
         conn.signing_required = False
@@ -884,26 +767,14 @@ def h_session_setup(srv, conn, hdr, body):
     session_flags = 0
     session_key = None
     if creds.is_anonymous:
-        # A null session proves nothing. It is accepted only where the operator
-        # has already said the share needs no password; otherwise it is a
-        # rejection, not a guest login, so that "no password configured" and
-        # "anonymous allowed" can never be the same state by accident.
         if not srv.auth.is_open:
             raise Smb2Error(wire.STATUS_LOGON_FAILURE,
                             "anonymous session refused; this share needs a password")
         session_flags = wire.SESSION_FLAG_IS_NULL
     else:
-        # Pass the domain through exactly as claimed, including empty. NTOWFv2
-        # folds it into the key, so substituting the server's default for a
-        # client that sent none derives a different key and fails a correct
-        # password. Empty is a value here, not a missing one.
         base_key = srv.auth.verify(creds.user, creds.nt_response, conn.challenge,
                                    domain=creds.domain)
         if base_key is None:
-            # Open mode: nothing was proved, so there is no key to sign with.
-            # Say so with IS_GUEST rather than pretend; a client whose policy
-            # requires signing decides for itself whether a guest session
-            # without it is acceptable (Windows: AllowInsecureGuestAuth).
             session_flags = wire.SESSION_FLAG_IS_GUEST
         else:
             session_key = spnego.exported_session_key(base_key, creds)
@@ -924,8 +795,6 @@ def h_session_setup(srv, conn, hdr, body):
     note("session established for %r from %s (dialect 0x%04x)"
          % (conn.user, conn.peer[0], conn.dialect or 0))
 
-    # No SPNEGO accept-completed for a bare-NTLMSSP client: there is no SPNEGO
-    # exchange to complete, and NTLMSSP has no fourth message.
     out = b"" if raw else spnego.neg_token_resp(spnego.ACCEPT_COMPLETED)
     body_out = struct.pack("<HHHH", 9, session_flags,
                            wire.HEADER_SIZE + 8 if out else 0, len(out))
@@ -936,8 +805,6 @@ def h_logoff(srv, conn, hdr, body):
     conn.close_all()
     conn.authenticated = False
     conn.trees.clear()
-    # The signing key stays until the next SESSION_SETUP replaces it: the
-    # LOGOFF reply is packed after this returns and must still be signed.
     return wire.STATUS_SUCCESS, struct.pack("<HH", 4, 0)
 
 
@@ -950,19 +817,14 @@ def h_tree_connect(srv, conn, hdr, body):
                                           "TREE_CONNECT path",
                                           least=wire.HEADER_SIZE + 8))
 
-    # \\server\share -- only the last component names anything here.
     name = path.rstrip("\\").rsplit("\\", 1)[-1]
     if name.upper() == "IPC$":
-        # IPC$ carries one pipe, srvsvc, so a client with no share name can ask
-        # which shares there are (RiptOPL's share picker, Explorer's \\server
-        # view, smbclient -L). See smb2_srvsvc.py.
         tree_id = conn._next_tree
         conn._next_tree += 1
         conn.trees[tree_id] = IPC_TREE
         log("tree connect IPC$ as tid", tree_id)
         body_out = struct.pack("<HBBIII", 16, wire.SHARE_TYPE_PIPE, 0,
-                               0x00000030,      # SMB2_SHAREFLAG_NO_CACHING
-                               0, 0x001F01FF)
+                               0x00000030, 0, 0x001F01FF)
         return wire.STATUS_SUCCESS, body_out, tree_id
     share = srv.share_named(name)
     if share is None:
@@ -985,7 +847,6 @@ def h_tree_disconnect(srv, conn, hdr, body):
 
 
 def _create_pipe(srv, conn, body):
-    """CREATE on IPC$: the srvsvc pipe, or not found."""
     name_off, name_len = struct.unpack_from("<HH", body, 44)
     name = wire.from_utf16(request_buffer(body, name_off, name_len, "CREATE name",
                                           least=wire.HEADER_SIZE + 56))
@@ -998,7 +859,7 @@ def _create_pipe(srv, conn, body):
         "<HBBIQQQQqqII16sII",
         89, 0, 0, wire.FILE_OPENED,
         0, 0, 0, 0, 4096, 0,
-        0x00000080, 0,                       # FILE_ATTRIBUTE_NORMAL
+        0x00000080, 0,
         struct.pack("<QQ", h.file_id, h.file_id),
         0, 0)
     return wire.STATUS_SUCCESS, body_out
@@ -1097,7 +958,7 @@ def h_close(srv, conn, hdr, body):
         except OSError as e:
             log("delete-on-close failed for", h.path, e)
 
-    if flags & 0x0001 and st is not None:       # POSTQUERY_ATTRIB
+    if flags & 0x0001 and st is not None:
         ctime, atime, mtime, chtime = wire._stat_times(st)
         return wire.STATUS_SUCCESS, struct.pack(
             "<HHIQQQQqqI", 60, flags, 0, ctime, atime, mtime, chtime,
@@ -1120,18 +981,12 @@ def h_flush(srv, conn, hdr, body):
 
 
 def _open_file(h, writable):
-    """The lazily-opened file behind a handle.
-
-    Opened on first use rather than at CREATE, because Explorer opens a handle
-    just to read attributes far more often than it reads bytes, and holding a
-    descriptor for every one of those is how a browse of a large folder runs the
-    process out of file descriptors.
-    """
+    """Lazily open the backing file; use unbuffered I/O when writable to avoid stale reads."""
     if h.fh is None:
-        h.fh = open(h.path, "r+b" if writable else "rb")
+        h.fh = open(h.path, "r+b" if writable else "rb", buffering=0 if writable else -1)
     elif writable and h.fh.mode == "rb":
         h.fh.close()
-        h.fh = open(h.path, "r+b")
+        h.fh = open(h.path, "r+b", buffering=0)
     return h.fh
 
 
@@ -1146,7 +1001,6 @@ def h_read(srv, conn, hdr, body):
         if not data:
             raise Smb2Error(wire.STATUS_PIPE_EMPTY, "nothing written to the pipe yet")
         body_out = struct.pack("<HBBIII", 17, wire.HEADER_SIZE + 16, 0, len(data), 0, 0)
-        # BUFFER_OVERFLOW is a warning with data: the client reads the rest.
         return (wire.STATUS_BUFFER_OVERFLOW if more else wire.STATUS_SUCCESS), body_out + data
     if h.is_dir:
         raise Smb2Error(wire.STATUS_INVALID_DEVICE_REQUEST, "read on a directory")
@@ -1156,8 +1010,6 @@ def h_read(srv, conn, hdr, body):
     fh.seek(offset)
     data = fh.read(length)
     if not data:
-        # Not an error condition to a human, but it is to the protocol: a
-        # zero-length success makes some clients retry the same offset forever.
         raise Smb2Error(wire.STATUS_END_OF_FILE, "read past the end")
 
     data_offset = wire.HEADER_SIZE + 16
@@ -1193,27 +1045,39 @@ def h_write(srv, conn, hdr, body):
     fh = _open_file(h, writable=True)
     fh.seek(offset)
     written = fh.write(data)
-    fh.flush()
     return wire.STATUS_SUCCESS, struct.pack("<HHIIHH", 17, 0, written, 0, 0, 0)
 
 
-def _listing_for(h, pattern):
-    """The snapshot a QUERY_DIRECTORY walks, with . and .. first.
-
-    Explorer copes without the dot entries, but a client that computes a parent
-    from the listing does not, and they cost nothing.
-    """
-    import fnmatch
-    names = [".", ".."]
+def _listing_for(h, share, pattern):
+    """Snapshot directory entries as (name, stat_result) pairs using os.scandir."""
+    entries = []
     try:
-        names += sorted(os.listdir(h.path))
+        dot_st = os.stat(h.path)
+        entries.append((".", dot_st))
+        parent_target = (h.path if os.path.realpath(h.path) == share.root
+                         else os.path.dirname(h.path))
+        parent_st = os.stat(parent_target)
+        entries.append(("..", parent_st))
     except OSError:
-        names = names
-    if pattern and pattern not in ("*", "*.*"):
-        keep = [n for n in names[:2]]
-        keep += [n for n in names[2:] if fnmatch.fnmatch(n.lower(), pattern.lower())]
-        names = keep
-    return names
+        pass
+
+    filter_pat = pattern.lower() if (pattern and pattern not in ("*", "*.*")) else None
+    scanned = []
+    try:
+        with os.scandir(h.path) as it:
+            for e in it:
+                if filter_pat and not fnmatch.fnmatch(e.name.lower(), filter_pat):
+                    continue
+                try:
+                    st = e.stat()
+                except OSError:
+                    continue
+                scanned.append((e.name, st))
+    except OSError:
+        pass
+    scanned.sort(key=lambda item: item[0])
+    entries.extend(scanned)
+    return entries
 
 
 def h_query_directory(srv, conn, hdr, body):
@@ -1233,7 +1097,7 @@ def h_query_directory(srv, conn, hdr, body):
     RESTART_SCANS = 0x01
     SINGLE_ENTRY = 0x02
     if h.listing is None or flags & RESTART_SCANS:
-        h.listing = _listing_for(h, pattern)
+        h.listing = _listing_for(h, share, pattern)
         h.cursor = 0
 
     out_len = min(out_len or wire.MAX_TRANSACT, wire.MAX_TRANSACT)
@@ -1242,30 +1106,15 @@ def h_query_directory(srv, conn, hdr, body):
     entries = []
     total = 0
     while h.cursor < len(h.listing):
-        name = h.listing[h.cursor]
-        if name == ".":
-            target = h.path
-        elif name == "..":
-            # At the share root the parent is outside the share, and the whole
-            # point of the boundary is that nothing above the root is described
-            # to a client -- not even its size and timestamps. Report the root
-            # itself, which is what a client needs the entry to exist for.
-            target = (h.path if os.path.realpath(h.path) == share.root
-                      else os.path.dirname(h.path))
-        else:
-            target = os.path.join(h.path, name)
-        try:
-            st = os.stat(target)
-        except OSError:
-            h.cursor += 1
-            continue
+        name, st = h.listing[h.cursor]
         record = wire.directory_entry(name, st, info_class, read_only)
         if record is None:
             raise Smb2Error(wire.STATUS_INVALID_PARAMETER,
                             "unsupported info class 0x%02x" % info_class)
-        padded = record + b"\x00" * ((8 - len(record) % 8) % 8)
+        pad_len = (8 - len(record) % 8) % 8
+        padded = record + b"\x00" * pad_len if pad_len else record
         if total + len(padded) > out_len and entries:
-            break                      # the rest comes on the next call
+            break
         entries.append(padded)
         total += len(padded)
         h.cursor += 1
@@ -1273,18 +1122,16 @@ def h_query_directory(srv, conn, hdr, body):
             break
 
     if not entries:
-        # The end of an enumeration is reported, not implied by an empty buffer.
-        # A client that gets success with nothing in it keeps asking.
         raise Smb2Error(wire.STATUS_NO_MORE_FILES, "end of directory")
 
-    blob = b""
+    blob = bytearray()
+    last_idx = len(entries) - 1
     for i, record in enumerate(entries):
-        last = i == len(entries) - 1
-        patched = struct.pack("<I", 0 if last else len(record)) + record[4:]
-        blob += patched
+        blob.extend(struct.pack("<I", 0 if i == last_idx else len(record)))
+        blob.extend(record[4:])
 
     body_out = struct.pack("<HHI", 9, wire.HEADER_SIZE + 8, len(blob))
-    return wire.STATUS_SUCCESS, body_out + blob
+    return wire.STATUS_SUCCESS, body_out + bytes(blob)
 
 
 def h_query_info(srv, conn, hdr, body):
@@ -1302,8 +1149,6 @@ def h_query_info(srv, conn, hdr, body):
     elif info_type == wire.INFO_TYPE_FILESYSTEM:
         blob = wire.fs_info(info_class, share.root)
     else:
-        # Security and quota are not answered. Explorer asks and carries on;
-        # pretending otherwise would mean inventing a descriptor.
         raise Smb2Error(wire.STATUS_NOT_SUPPORTED,
                         "info type 0x%02x is not served" % info_type)
 
@@ -1342,19 +1187,15 @@ def h_set_info(srv, conn, hdr, body):
         h.delete_on_close = bool(payload[0])
         return wire.STATUS_SUCCESS, struct.pack("<H", 2)
     if info_class == wire.FILE_BASIC_INFORMATION:
-        # Timestamps are accepted and ignored rather than refused: Explorer sets
-        # them on every copy, and failing the call fails the copy.
         return wire.STATUS_SUCCESS, struct.pack("<H", 2)
     if info_class == wire.FILE_RENAME_INFORMATION and len(payload) >= 20:
-        # Byte 0 is ReplaceIfExists, and it is not advisory: a file manager sends
-        # 0 for an ordinary rename and expects a collision to be refused.
-        # os.replace overwrites unconditionally, so honouring the flag is the
-        # difference between a refused rename and a destroyed file.
         replace_if_exists = bool(payload[0])
         name_len = struct.unpack_from("<I", payload, 16)[0]
         if 20 + name_len > len(payload):
             raise Smb2Error(wire.STATUS_INVALID_PARAMETER, "rename name runs past the buffer")
         target = wire.from_utf16(payload[20:20 + name_len])
+        if not target or os.path.realpath(h.path) == h.share.root:
+            raise Smb2Error(wire.STATUS_ACCESS_DENIED, "cannot rename the share root")
         dest = h.share.resolve(target)
         if os.path.exists(dest) and not os.path.samefile(dest, h.path):
             if not replace_if_exists:
@@ -1373,8 +1214,6 @@ def h_echo(srv, conn, hdr, body):
 
 
 def h_cancel(srv, conn, hdr, body):
-    # Nothing here runs long enough to cancel, and a CANCEL is never answered:
-    # a reply to one is itself a protocol error.
     return None, None, None
 
 
@@ -1399,7 +1238,6 @@ def h_ioctl(srv, conn, hdr, body):
         except srvsvc.RpcError as e:
             raise Smb2Error(wire.STATUS_INVALID_PARAMETER, "srvsvc: %s" % e)
         if max_out and len(out) > max_out:
-            # The rest waits in the pipe for READs, as on Windows.
             h.pipe.outbox = out[max_out:] + h.pipe.outbox
             out = out[:max_out]
             status = wire.STATUS_BUFFER_OVERFLOW
@@ -1412,16 +1250,6 @@ def h_ioctl(srv, conn, hdr, body):
 
 
 def validate_negotiate_info(srv, conn, data):
-    """FSCTL_VALIDATE_NEGOTIATE_INFO (MS-SMB2 3.3.5.15.12).
-
-    An SMB 3.x client re-sends, inside a signed message, what it offered in its
-    NEGOTIATE; the server checks it against what it actually received and
-    answers with what it actually sent. The signature is what makes this
-    worth doing: a man in the middle who downgraded the unsigned NEGOTIATE
-    cannot forge this exchange. Windows and smbprotocol refuse the share when
-    the answer is missing. A mismatch means the NEGOTIATE was tampered with
-    and the connection is dropped, as the protocol requires.
-    """
     if len(data) < 24:
         raise Smb2Error(wire.STATUS_INVALID_PARAMETER, "short VALIDATE_NEGOTIATE_INFO")
     caps, guid, mode, count = struct.unpack_from("<I16sHH", data, 0)
@@ -1461,19 +1289,11 @@ _HANDLERS = {
 # CLI
 # --------------------------------------------------------------------------- #
 
-# The kernel side of Windows file sharing. srvnet.sys owns the TCP 445 listener
-# and stays loaded while anything depends on it: srv2.sys (the SMB2/3 server)
-# and srv.sys (the SMB1 server driver, loaded even when SMB1 is disabled).
-# Stopping LanmanServer alone leaves all three running and 445 bound, so the
-# takeover pauses them in dependency order -- srv, then srv2, then srvnet --
-# and starts them again in reverse. Stop only, never disable.
 _SMB_DRIVERS = ("srv", "srv2", "srvnet")
 _TAKE_445_SERVICES = frozenset(("LanmanServer", "Browser") + _SMB_DRIVERS)
 
 
 def _port_free(bind, port):
-    """True if a TCP bind on (bind, port) succeeds right now: the direct test
-    for whether Windows has released the port, rather than service states."""
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         probe.bind((bind, port))
@@ -1486,19 +1306,6 @@ def _port_free(bind, port):
 
 def take_445(stop_timeout=10.0, poll_interval=0.25, restore_timeout=10.0,
              bind="0.0.0.0", port_free=None):
-    """Temporarily stop Windows file sharing before taking port 445.
-
-    The service can report that Stop-Service returned while it is still
-    stopping, so its state is verified before anything else happens. If TCP
-    445 is still bound once LanmanServer is Stopped, the SMB kernel drivers
-    (srv, srv2, srvnet) are paused too, in dependency order, and only when
-    nothing outside Windows file sharing depends on them. Never enable SMB1
-    or change any service's startup configuration.
-
-    `port_free` is a zero-argument probe of TCP 445 (tests inject one; the
-    default really binds `bind`:445). Returns a restore callback, or None if
-    the takeover was refused or failed.
-    """
     import subprocess
 
     system_root = (os.environ.get("SystemRoot") or os.environ.get("windir")
@@ -1520,8 +1327,6 @@ def take_445(stop_timeout=10.0, poll_interval=0.25, restore_timeout=10.0,
                   name).stdout.strip()
 
     def foreign_dependents(name):
-        """Running services that depend on `name` and are not part of Windows
-        file sharing itself. Other people's software is never paused."""
         out = ps("(Get-Service %s -ErrorAction SilentlyContinue).DependentServices"
                  " | Where-Object { $_.Status -eq 'Running' }"
                  " | ForEach-Object { $_.Name }" % name).stdout.split()
@@ -1538,17 +1343,10 @@ def take_445(stop_timeout=10.0, poll_interval=0.25, restore_timeout=10.0,
     initial = status("LanmanServer")
     browser = status("Browser")
     originally_running = initial == "Running"
-    stopped_drivers = []  # in stop order; restored in reverse
+    stopped_drivers = []
     restored = []
 
     def start_service(name):
-        """Start `name` only after its stop finishes; True once it is Running.
-
-        A timed-out Stop-Service can leave Windows in StopPending. Start-Service
-        cannot reliably run in that state, so wait for Stopped before starting.
-        Only report success when the service actually reaches Running; on
-        timeout, log the recovery command and let the caller retry later.
-        """
         deadline = time.monotonic() + restore_timeout
         while True:
             state = status(name)
@@ -1571,12 +1369,6 @@ def take_445(stop_timeout=10.0, poll_interval=0.25, restore_timeout=10.0,
             time.sleep(poll_interval)
 
     def restore():
-        """Put Windows file sharing back exactly as it was found, once.
-
-        Drivers first, in reverse order (srvnet carries srv2; srv2 carries srv
-        and LanmanServer), then the service. The callback stays retryable
-        until LanmanServer is seen Running again.
-        """
         if restored:
             return
         for name in reversed(stopped_drivers):
@@ -1593,8 +1385,6 @@ def take_445(stop_timeout=10.0, poll_interval=0.25, restore_timeout=10.0,
             ps("Start-Service Browser -ErrorAction SilentlyContinue")
 
     if initial == "Stopped":
-        # The drivers can still hold 445 (for example after an interrupted
-        # restore), so the port check below still runs.
         note("[445] LanmanServer was already stopped; leaving it unchanged.")
     elif not originally_running:
         note("[445] cannot verify LanmanServer is running or stopped (state: %s)." %
@@ -1609,7 +1399,7 @@ def take_445(stop_timeout=10.0, poll_interval=0.25, restore_timeout=10.0,
                 note("[445] could not stop LanmanServer; administrator rights "
                      "or a dependent service may prevent takeover.",
                      res.stderr.strip())
-                restore()  # Even a failed stop request may have changed its state.
+                restore()
                 return None
             if not wait_for("LanmanServer", "Stopped", stop_timeout):
                 note("[445] LanmanServer did not reach Stopped within %.1fs." %
@@ -1632,9 +1422,7 @@ def take_445(stop_timeout=10.0, poll_interval=0.25, restore_timeout=10.0,
                 restore()
                 return None
             note("[445] stopping %s driver..." % name)
-            stopped_drivers.append(name)  # A failed stop may still change state.
-            # No -Force: Windows must refuse rather than stop a dependent we
-            # did not inspect.
+            stopped_drivers.append(name)
             res = ps("Stop-Service -Name %s -ErrorAction Stop" % name)
             if res.returncode:
                 note("[445] could not stop the %s driver:" % name,
@@ -1647,23 +1435,14 @@ def take_445(stop_timeout=10.0, poll_interval=0.25, restore_timeout=10.0,
                 restore()
                 return None
         if not port_free():
-            # Release can lag the driver stop by a moment; the listener's own
-            # retry covers that. Anything longer is reported by bind_hint.
             note("[445] 445 not released yet; the listener will retry briefly.")
     except BaseException:
-        # Preserve the previous Windows file-sharing state if startup is
-        # interrupted after the stop request.
         restore()
         raise
     return restore
 
 
 def listen_after_take_445(server, bind, port, timeout=10.0, interval=0.25):
-    """Retry only the expected Windows 445-release errors, on exactly 445.
-
-    A successful Stop-Service is not proof that srvnet.sys has released its
-    listener. No fallback port is safe: clients expecting 445 would miss it.
-    """
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -1677,12 +1456,6 @@ def listen_after_take_445(server, bind, port, timeout=10.0, interval=0.25):
 
 
 def bind_hint(port, err, take_445=False):
-    """What to do about a failed bind, or "" when there is nothing specific.
-
-    Port 445 is the case worth explaining. Neutrino's SMB driver and Windows'
-    own client can only connect there, and the two ways it fails have
-    different fixes on every OS.
-    """
     if port != 445:
         return ""
     if take_445 and os.name == "nt":
@@ -1779,9 +1552,6 @@ def main(argv=None):
 
     auth = build_authenticator(args.user, args.open)
     ceiling = wire.CEILING_SMB3 if args.smb_version == 3 else wire.CEILING_SMB2
-    # The open-share warning's address listing can wait on a slow hostname
-    # lookup; do it before the socket exists so it never sits between
-    # bind() and serve_forever().
     open_share_warnings = (_open_share_warning_lines(args.bind)
                            if auth.is_open else [])
 
@@ -1797,9 +1567,6 @@ def main(argv=None):
         from launcher.session_stats import SessionStats
         server.session_stats = SessionStats("smbv%d" % args.smb_version)
 
-    # One cleanup owner from take-445 on: a stop request can land during the
-    # bind or the banner, not only in serve_forever(). take_445 restores by
-    # itself if it is interrupted mid-stop.
     restore = None
     try:
         want_port = args.port
@@ -1830,8 +1597,8 @@ def main(argv=None):
             for line in open_share_warnings:
                 note(line)
         else:
-            note("  users: " + ", ".join(sorted(args.user and
-                                                [u.split(":", 1)[0] for u in args.user])))
+            usernames = sorted(u.split(":", 1)[0] for u in (args.user or []))
+            note("  users: " + ", ".join(usernames))
         if port != 445:
             note("  Windows and Neutrino can only connect on port 445; this is %d. "
                  "Map it, or run the SMBv1 mode for OPL." % port)
@@ -1846,7 +1613,6 @@ def main(argv=None):
         try:
             server.stop()
         finally:
-            # Always restore, even if server.stop() itself raises.
             if restore is not None:
                 restore()
     return 0
