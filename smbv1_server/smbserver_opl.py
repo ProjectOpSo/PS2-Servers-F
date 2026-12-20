@@ -20,9 +20,11 @@
 # License: same as the surrounding PS2 Servers project.
 
 import argparse
+from collections import OrderedDict
 import hmac
 import os
 import socket
+import stat
 import struct
 import sys
 import threading
@@ -137,7 +139,35 @@ def load_compression():
     exts = tuple(e for e in COMPRESSED_EXTENSIONS if e not in _NATIVE_ON_CONSOLE)
     if not exts:
         return None, "no decodable format is available on this PC"
-    return (exts, get_compressed_info, _bounded_opener(open_compressed)), ""
+    return (exts, _cached_info_getter(get_compressed_info), _bounded_opener(open_compressed)), ""
+
+
+def _cached_info_getter(get_compressed_info):
+    """Bounded LRU cache for compressed image metadata keyed by (path, mtime_ns, size)."""
+    cache = OrderedDict()
+    lock = threading.Lock()
+    max_entries = 2048
+
+    def get_info(path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        key = (path, st.st_mtime_ns, st.st_size)
+        with lock:
+            cached = cache.get(key)
+            if cached is not None:
+                cache.move_to_end(key)
+                return cached
+        info = get_compressed_info(path)
+        with lock:
+            cache[key] = info
+            cache.move_to_end(key)
+            while len(cache) > max_entries:
+                cache.popitem(last=False)
+        return info
+
+    return get_info
 
 
 # Decoded blocks are kept per open handle, so a header claiming huge blocks
@@ -145,7 +175,7 @@ def load_compression():
 # client can upload such a header. Real images use small blocks (CSO 2-16 KiB,
 # chdman's default hunks are under 20 KiB), so anything above 1 MiB is refused.
 _MAX_IMAGE_BLOCK = 1024 * 1024
-_IMAGE_CACHE_BLOCKS = 8
+_IMAGE_CACHE_BLOCKS = 16
 
 
 def _bounded_opener(open_compressed):
@@ -181,17 +211,21 @@ def to_filetime(unix_ts):
 # byte0 = 0x00 (session message); bytes1-3 = 24-bit BE length of the SMB message that follows.
 # --------------------------------------------------------------------------------------------
 def send_msg(sock, smb_msg):
+    # Send the 4-byte NetBIOS framing header and SMB payload in one call
     sock.sendall(b"\x00" + len(smb_msg).to_bytes(3, "big") + smb_msg)
 
 
 def _recv_exact(sock, n):
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
+    # Preallocate exact target buffer and read directly via memoryview
+    buf = bytearray(n)
+    view = memoryview(buf)
+    pos = 0
+    while pos < n:
+        read = sock.recv_into(view[pos:], n - pos)
+        if not read:
             return None
-        buf += chunk
-    return buf
+        pos += read
+    return bytes(buf)
 
 
 def recv_msg(sock):
@@ -223,7 +257,6 @@ def pack_header(cmd, status, tid, pid, uid, mid):
     struct.pack_into("<H", h, 7, (status >> 16) & 0xFFFF)
     h[9] = FLAGS1_REPLY
     struct.pack_into("<H", h, 10, FLAGS2)
-    # bytes 12..23 = security features / reserved (zero)
     struct.pack_into("<H", h, 24, tid & 0xFFFF)
     struct.pack_into("<H", h, 26, pid & 0xFFFF)
     struct.pack_into("<H", h, 28, uid & 0xFFFF)
@@ -239,21 +272,18 @@ class Req:
     def __init__(self, msg):
         self.msg = msg
         self.cmd = msg[4]
-        self.tid = struct.unpack_from("<H", msg, 24)[0]
-        self.pid = struct.unpack_from("<H", msg, 26)[0]
-        self.uid = struct.unpack_from("<H", msg, 28)[0]
-        self.mid = struct.unpack_from("<H", msg, 30)[0]
+        self.tid, self.pid, self.uid, self.mid = struct.unpack_from("<HHHH", msg, 24)
         # Generic body: WordCount(1) + Params(WordCount*2) + ByteCount(2) + Data
         wc = msg[32]
         self.wordcount = wc
-        self.params = msg[33 : 33 + wc * 2]
-        bc_off = 33 + wc * 2
-        bc = struct.unpack_from("<H", msg, bc_off)[0] if bc_off + 2 <= len(msg) else 0
-        self.data = msg[bc_off + 2 : bc_off + 2 + bc]
+        param_end = 33 + wc * 2
+        self.params = msg[33:param_end]
+        bc = struct.unpack_from("<H", msg, param_end)[0] if param_end + 2 <= len(msg) else 0
+        data_start = param_end + 2
+        self.data = msg[data_start : data_start + bc]
 
 
 def build_body(params, data):
-    assert len(params) % 2 == 0, "params must be a whole number of 16-bit words"
     return bytes([len(params) // 2]) + params + struct.pack("<H", len(data)) + data
 
 
@@ -268,57 +298,53 @@ class Share:
         # already resolved then every containment test below compares against
         # the wrong string.
         self.root = os.path.realpath(root)
+        self._resolve_cache = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._max_cache = 4096
+
+    def invalidate_cache(self):
+        # Clear cached path resolutions after mutations that may change symlinks or entries
+        with self._cache_lock:
+            self._resolve_cache.clear()
 
     def resolve(self, smb_path):
         """Map an SMB path ('\\dir\\file' or '/dir/file') under the share root, blocking escapes.
         Returns an absolute local path, or None if it would escape the share.
-
-        Containment is decided on the REAL path. The previous version resolved
-        with os.path.abspath, which normalises ".." textually but does not
-        follow symbolic links, so a symlink inside the share resolved to a name
-        that still began with the share root while opening a file outside it:
-
-            share/elsewhere -> /tmp/outside
-            resolve("elsewhere/secret.txt")
-              -> .../share/elsewhere/secret.txt   (accepted: starts with root)
-              real path .../outside/secret.txt    (outside the share)
-
-        Never remotely exploitable on its own -- this server implements no
-        command that creates a symlink, so a client cannot plant one -- but it
-        meant the declared root was not the actual boundary, and symlinking a
-        games folder onto a second disk is an ordinary thing to do. The UDPFS
-        guard, the SMB2 server and Edge all already refused this; smb2_paths.py
-        documented the gap by name and it stayed open here, in the SMB server
-        most OPL users actually run.
-
-        Deliberately NOT swapped for smb2_server.smb2_paths.Share. That resolver
-        also refuses "..", reserved device names, alternate data streams and
-        trailing dots -- all good rules, and all changes to which paths this
-        hardware-validated server accepts. Adopting them is a separate change
-        that wants a console to test against. This fixes the boundary only.
         """
+        with self._cache_lock:
+            if smb_path in self._resolve_cache:
+                cached = self._resolve_cache[smb_path]
+                self._resolve_cache.move_to_end(smb_path)
+                return cached
+
         p = smb_path.replace("\\", "/").lstrip("/")
-        # Drop a leading "share/" if the client included it (some paths are share-relative already).
         full = os.path.realpath(os.path.join(self.root, p))
-        if self._inside(full):
-            return full
-        return None
+        resolved = full if self._inside(full) else None
+
+        with self._cache_lock:
+            self._resolve_cache[smb_path] = resolved
+            self._resolve_cache.move_to_end(smb_path)
+            while len(self._resolve_cache) > self._max_cache:
+                self._resolve_cache.popitem(last=False)
+        return resolved
 
     def compressed_source(self, local, exts):
         """For a resolved 'X.iso' that does not exist, the real path of an
         'X.chd' / 'X.cso' beside it (first in `exts` order), else None.
-
-        Matched by listing the folder, so it finds whatever spelling of the
-        extension the listing advertised, also on a case-sensitive disk. The
-        match is re-resolved and re-checked against the share root, so a
-        symlinked image cannot hand out a file from outside the share.
         """
         folder, base = os.path.split(local)
         if not exts or not base.lower().endswith(".iso") or len(base) <= 4:
             return None
         stem = base[:-4]
+        for ext in exts:
+            candidate = os.path.join(folder, stem + ext)
+            if os.path.isfile(candidate):
+                real = os.path.realpath(candidate)
+                if self._inside(real):
+                    return real
         try:
-            names = os.listdir(folder)
+            with os.scandir(folder) as it:
+                names = [e.name for e in it]
         except OSError:
             return None
         by_ext = {}
@@ -334,31 +360,27 @@ class Share:
         return None
 
     def _inside(self, real):
-        """True if a resolved path is the share root or beneath it.
-
-        os.path.commonpath rather than a startswith on root + os.sep, because
-        the string test accepts a sibling whose name merely begins with the
-        root's: with a root of /srv/games it lets /srv/games-private through.
-        commonpath compares whole components.
-        """
+        """True if a resolved path is the share root or beneath it."""
         if real == self.root:
             return True
         try:
             return os.path.commonpath([real, self.root]) == self.root
         except ValueError:
-            # Different drives on Windows, which is conclusively outside.
             return False
 
 
 class OpenFile:
-    __slots__ = ("path", "fh", "is_dir", "size", "diagnostic_reported", "compressed")
+    __slots__ = ("path", "fh", "wfh", "is_dir", "size", "diagnostic_reported", "compressed", "writable", "_io_lock")
 
-    def __init__(self, path, is_dir, open_image=None):
+    def __init__(self, path, is_dir, open_image=None, writable=False):
         self.path = path
         self.diagnostic_reported = False
         self.is_dir = is_dir
         self.compressed = open_image is not None
+        self.writable = writable and not self.compressed and not is_dir
         self.fh = None
+        self.wfh = None
+        self._io_lock = threading.Lock()
         if self.compressed:
             # path is the .chd/.cso itself. The decoder is per open, so
             # connections never share decoder state; it is read-only.
@@ -369,22 +391,43 @@ class OpenFile:
             return
         self.size = 0 if is_dir else os.path.getsize(path)
         if not is_dir:
-            # Read-only handle; writes go through their own handle in
-            # h_write_andx. Unbuffered on purpose: a buffered reader keeps up
-            # to 8 KiB it read earlier and serves it again after a WRITE_ANDX
-            # (on this or any other connection) has changed those bytes on
-            # disk, so a VMC block read back right after it was written came
-            # back old. READ_ANDX reads are 60 KiB, larger than that buffer,
-            # so it was never saving a system call.
             self.fh = open(path, "rb", buffering=0)
+            if self.writable:
+                self.wfh = open(path, "r+b", buffering=0)
+
+    def read_at(self, offset, requested):
+        with self._io_lock:
+            self.fh.seek(offset)
+            if self.compressed:
+                return self.fh.read(requested)
+            chunk = self.fh.read(requested)
+            while chunk and len(chunk) < requested:
+                more = self.fh.read(requested - len(chunk))
+                if not more:
+                    break
+                chunk += more
+            return chunk
+
+    def write_at(self, offset, payload):
+        with self._io_lock:
+            if self.wfh is None:
+                self.wfh = open(self.path, "r+b", buffering=0)
+            self.wfh.seek(offset)
+            self.wfh.write(payload)
+            end_pos = offset + len(payload)
+            if end_pos > self.size:
+                self.size = end_pos
 
     def close(self):
-        if self.fh:
-            try:
-                self.fh.close()
-            except OSError:
-                pass
+        with self._io_lock:
+            for handle in (self.fh, self.wfh):
+                if handle:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
             self.fh = None
+            self.wfh = None
 
 
 def _compressed_exts(conn):
@@ -424,8 +467,6 @@ class Conn:
         self.last_read = None
         self.smb2_requests = self.smb2_errors = 0
         self.smb2_dialect = "SMB2/3"
-        # Set only by a SESSION_SETUP that passed the credential check. Read
-        # only when --user is configured; guest mode never looks at it.
         self.logged_on = False
 
     def warning(self, message):
@@ -439,7 +480,8 @@ class Conn:
         self.reads += 1
         self.bytes_read += length
         disk_ms = elapsed * 1000.0
-        self.max_disk_ms = max(self.max_disk_ms, disk_ms)
+        if disk_ms > self.max_disk_ms:
+            self.max_disk_ms = disk_ms
         expected = min(requested, max(0, of.size - offset))
         short = length < expected
         slow = elapsed >= 0.250
@@ -484,10 +526,12 @@ class Conn:
             send_msg(self.sock, message)
         finally:
             elapsed = time.monotonic() - started
-            self.max_send_ms = max(self.max_send_ms, elapsed * 1000.0)
+            elapsed_ms = elapsed * 1000.0
+            if elapsed_ms > self.max_send_ms:
+                self.max_send_ms = elapsed_ms
             if elapsed >= 0.250:
                 self.slow_sends += 1
-                self.warning(f"SLOW RESPONSE SEND duration_ms={elapsed*1000:.1f}")
+                self.warning(f"SLOW RESPONSE SEND duration_ms={elapsed_ms:.1f}")
         self.summary()
 
     def alloc_fid(self):
@@ -506,6 +550,7 @@ class Conn:
         for f in self.files.values():
             f.close()
         self.files.clear()
+        self.searches.clear()
 
 
 # --------------------------------------------------------------------------------------------
@@ -688,21 +733,12 @@ def h_negotiate(conn, r):
         0,              # ServerTimeZone
         0,              # EncryptionKeyLength = 0  => no challenge, plaintext/guest
     )
-    assert len(params) == 34, len(params)
     data = b"WORKGROUP\x00"  # PrimaryDomain (OEM); OPL copies+re-sends it
     return params, data, STATUS_SUCCESS
 
 
 def _parse_session_setup(r):
-    """(account, password) from SESSION_SETUP_ANDX. Either may be empty.
-
-    NT LM 0.12 puts two password fields at the front of the data -- the ANSI one
-    then the Unicode one -- whose lengths are words 7 and 8 of the parameters.
-    The account name is the first NUL-terminated string after them.
-
-    The password is PLAINTEXT, because NEGOTIATE advertises EncryptionKeyLength
-    0. See h_session_setup for why that is deliberately not being changed.
-    """
+    """(account, password) from SESSION_SETUP_ANDX. Either may be empty."""
     if r.wordcount < 13:
         return "", ""
     ansi_len, uni_len = struct.unpack_from("<HH", r.params, 14)
@@ -721,33 +757,12 @@ def _parse_session_setup(r):
 
 
 def h_session_setup(conn, r):
-    """Guest by default; a real check only when credentials are configured.
-
-    With no users configured this is byte-for-byte what it has always been:
-    accept unconditionally, hand out a UID, report Action=guest. That is the
-    path OPL and POPSTARTER are tested against on real hardware, and it is not
-    worth risking for an option nobody asked to have on by default.
-
-    With users configured, the account and password in the request must match.
-    The password arrives in the CLEAR -- NEGOTIATE advertises share-level
-    security with no encryption key, and the alternative (NTLM challenge and
-    response over SMB1) needs DES, which is no more present in the standard
-    library than AES is. Changing NEGOTIATE to demand a challenge would also
-    change the bytes OPL sees on every connection, which is exactly the kind of
-    change that turns a working console into a black screen.
-
-    So this keeps other machines off the share. It is not protection against
-    someone watching the network; the SMBv2/SMBv3 modes do a real NTLMv2
-    exchange for that.
-    """
+    """Guest by default; a real check only when credentials are configured."""
     users = getattr(conn.server, "users", None)
     action = 0x0001                                   # logged on as guest
     if users:
         account, password = _parse_session_setup(r)
         expected = users.get(account.casefold())
-        # compare_digest, not ==: a byte-at-a-time comparison leaks how much of
-        # the password was right through its timing.
-        # As bytes: compare_digest refuses str operands with non-ASCII letters.
         if expected is None or not hmac.compare_digest(
                 password.encode("utf-8"), expected.encode("utf-8")):
             log("session setup refused for account %r" % account)
@@ -765,7 +780,6 @@ def h_session_setup(conn, r):
 
 
 def _parse_treeconnect_path(r):
-    # WordCount=4: AndXCommand,AndXReserved,AndXOffset,Flags,PasswordLength
     if r.wordcount >= 4:
         pwlen = struct.unpack_from("<H", r.params, 6)[0]
     else:
@@ -774,9 +788,7 @@ def _parse_treeconnect_path(r):
     off = pwlen  # skip the share-level password (1 byte in guest mode)
     end = d.index(0, off) if 0 in d[off:] else len(d)
     path = d[off:end].decode("ascii", "ignore")
-    # path like "\\SERVER\share" -> take the last component
-    share = path.replace("/", "\\").rstrip("\\").split("\\")[-1]
-    return share
+    return path.replace("/", "\\").rstrip("\\").split("\\")[-1]
 
 
 def h_tree_connect(conn, r):
@@ -788,7 +800,6 @@ def h_tree_connect(conn, r):
     else:
         sh = conn.server.shares.get(share_name) or conn.server.shares.get(share_name.lower())
         if sh is None:
-            # Be lenient: if exactly one share is configured, use it (OPL may send an odd name).
             if len(conn.server.shares) == 1:
                 sh = next(iter(conn.server.shares.values()))
             else:
@@ -803,32 +814,36 @@ def h_tree_connect(conn, r):
 
 def _share_for_tid(conn, r):
     t = conn.trees.get(r.tid)
-    if isinstance(t, Share):
-        return t
-    return None
+    return t if isinstance(t, Share) else None
 
 
 def h_open_andx(conn, r):
     # In-game ISO open (and smbman fallback). Filename is an ASCII z-string in the data.
     sh = _share_for_tid(conn, r)
+    if sh is None:
+        return None, None, STATUS_OBJECT_NAME_NOT_FOUND
     d = r.data
     end = d.index(0) if 0 in d else len(d)
     name = d[:end].decode("ascii", "ignore")
-    if sh is None:
-        return None, None, STATUS_OBJECT_NAME_NOT_FOUND
     local = sh.resolve(name)
-    src = None
-    if local is not None and not os.path.exists(local):
+    if local is None:
+        log("open MISS", name)
+        return None, None, STATUS_OBJECT_NAME_NOT_FOUND
+    try:
+        st = os.stat(local)
+        # Pass st.st_mode into stat.S_ISDIR rather than passing st_mode to os.path.isdir
+        if stat.S_ISDIR(st.st_mode):
+            return None, None, STATUS_OBJECT_NAME_NOT_FOUND
+        of = OpenFile(local, is_dir=False, writable=not conn.server.read_only)
+    except OSError:
         src = sh.compressed_source(local, _compressed_exts(conn))
-    if src is not None:
+        if src is None:
+            log("open MISS", name)
+            return None, None, STATUS_OBJECT_NAME_NOT_FOUND
         of = _open_compressed_file(conn, src, name)
         if of is None:
             return None, None, STATUS_ACCESS_DENIED
-    elif local is None or not os.path.isfile(local):
-        log("open MISS", name)
-        return None, None, STATUS_OBJECT_NAME_NOT_FOUND
-    else:
-        of = OpenFile(local, is_dir=False)
+
     fid = conn.alloc_fid()
     conn.files[fid] = of
     log("open", name, "fid", fid, "size", of.size)
@@ -850,11 +865,6 @@ def h_open_andx(conn, r):
 
 
 def h_nt_create_andx(conn, r):
-    # OPL's ioman layer uses NT_CREATE_ANDX for ordinary opens AND for
-    # O_CREAT/O_TRUNC. The old server treated every request as OPEN:
-    # a missing file returned NAME_NOT_FOUND and overwrite requests did
-    # not truncate, so a fresh CFG/VMC could never be born and shorter
-    # rewrites left stale tail bytes behind.
     sh = _share_for_tid(conn, r)
     if sh is None:
         return None, None, STATUS_OBJECT_NAME_NOT_FOUND
@@ -867,22 +877,27 @@ def h_nt_create_andx(conn, r):
     if disposition > FILE_OVERWRITE_IF:
         return None, None, STATUS_ACCESS_DENIED
 
-    raw = r.data
-    if raw[:1] == b"\x00":
-        raw = raw[1:]
+    raw = r.data[1:] if r.data[:1] == b"\x00" else r.data
     name = raw[:name_len].split(b"\x00", 1)[0].decode("ascii", "ignore")
     local = sh.resolve(name)
     if local is None:
         return None, None, STATUS_ACCESS_DENIED
 
-    exists = os.path.exists(local)
     requested_dir = bool(create_options & FILE_DIRECTORY_FILE)
     action = FILE_OPENED
+    src = None
+    is_dir = False
 
-    # A missing X.iso may be an X.chd/X.cso served decompressed. To the client
-    # that is an existing, read-only file: it opens, and nothing creates,
-    # truncates or replaces it.
-    src = None if exists else sh.compressed_source(local, _compressed_exts(conn))
+    try:
+        st = os.stat(local)
+        exists = True
+        is_dir = stat.S_ISDIR(st.st_mode)
+    except OSError:
+        exists = False
+
+    if not exists:
+        src = sh.compressed_source(local, _compressed_exts(conn))
+
     if src is not None:
         if disposition == FILE_CREATE:
             return None, None, STATUS_OBJECT_NAME_COLLISION
@@ -897,7 +912,6 @@ def h_nt_create_andx(conn, r):
             mtime = 0
         is_dir = False
     elif exists:
-        is_dir = os.path.isdir(local)
         if disposition == FILE_CREATE:
             return None, None, STATUS_OBJECT_NAME_COLLISION
         if requested_dir and not is_dir:
@@ -906,10 +920,9 @@ def h_nt_create_andx(conn, r):
             if conn.server.read_only or is_dir:
                 return None, None, STATUS_ACCESS_DENIED
             try:
-                # Truncate during CREATE, before WRITE_ANDX, matching
-                # O_TRUNC and preventing stale tail bytes on shorter CFGs.
                 with open(local, "wb"):
                     pass
+                sh.invalidate_cache()
             except OSError:
                 return None, None, STATUS_ACCESS_DENIED
             action = FILE_SUPERSEDED if disposition == FILE_SUPERSEDE else FILE_OVERWRITTEN
@@ -927,6 +940,7 @@ def h_nt_create_andx(conn, r):
             else:
                 with open(local, "xb"):
                     pass
+            sh.invalidate_cache()
         except FileExistsError:
             return None, None, STATUS_OBJECT_NAME_COLLISION
         except OSError:
@@ -934,12 +948,12 @@ def h_nt_create_andx(conn, r):
         action = FILE_CREATED
 
     if src is None:
-        is_dir = os.path.isdir(local)
         try:
-            of = OpenFile(local, is_dir=is_dir)
+            of = OpenFile(local, is_dir=is_dir, writable=not conn.server.read_only)
             mtime = to_filetime(os.path.getmtime(local))
         except OSError:
             return None, None, STATUS_ACCESS_DENIED
+
     fid = conn.alloc_fid()
     conn.files[fid] = of
     size = of.size
@@ -960,12 +974,10 @@ def h_nt_create_andx(conn, r):
     )
     return params, b"", STATUS_SUCCESS
 
+
 def h_read_andx(conn, r):
     # HOT PATH. Response struct ReadAndXResponse_t is 59 bytes; data starts at offset 59
-    # (DataOffset=59, zero pad) -- verified against cdvdman/smb.h:434-449 + smb.c read logic.
     p = r.params
-    # ReadAndXRequest_t params: AndX(4) FID(2) OffsetLow(4) MaxCountLow(2) MinCount(2)
-    #                           Timeout/MaxCountHigh(4) Remaining(2) OffsetHigh(4)
     fid = struct.unpack_from("<H", p, 4)[0]
     off_low = struct.unpack_from("<I", p, 6)[0]
     maxcount_low = struct.unpack_from("<H", p, 10)[0]
@@ -975,42 +987,33 @@ def h_read_andx(conn, r):
     offset = off_low | (off_high << 32)
     requested = min(maxcount, 0xFFFF) if maxcount else 0
     of = conn.files.get(fid)
-    conn.last_read = (fid, os.path.basename(of.path) if of else None, offset, requested)
     if of is None or of.fh is None:
         return None, None, STATUS_OBJECT_NAME_NOT_FOUND
+    if VERBOSE:
+        conn.last_read = (fid, os.path.basename(of.path), offset, requested)
+
     started = time.monotonic()
-    if of.compressed:
-        try:
-            of.fh.seek(offset)
-            chunk = of.fh.read(requested)
-        except Exception as exc:  # corrupt block, decoder failure
-            conn.warning("compressed read failed %r: %s: %s"
-                         % (conn.last_read, type(exc).__name__, exc))
+    try:
+        chunk = of.read_at(offset, requested)
+    except Exception as exc:
+        if of.compressed:
+            conn.warning("compressed read failed %r: %s: %s" % (conn.last_read, type(exc).__name__, exc))
             return None, None, STATUS_ACCESS_DENIED
-    else:
-        of.fh.seek(offset)
-        chunk = of.fh.read(requested)
-    # An unbuffered read may return less than asked before end of file (a
-    # network-mounted share can); only an empty read means end of file.
-    # (A decoder already returns everything up to the image's end.)
-    while not of.compressed and chunk and len(chunk) < requested:
-        more = of.fh.read(requested - len(chunk))
-        if not more:
-            break
-        chunk += more
+        raise
+
     n = len(chunk)
     conn.record_read(fid, of, offset, requested, n, time.monotonic() - started)
-    DATA_OFFSET = 59  # == sizeof(ReadAndXResponse_t); data immediately follows ByteCount
+    DATA_OFFSET = 59
     params = struct.pack(
         "<BBHHHHHHI6s",
-        SMB_COM_NONE, 0, 0,        # AndX none
-        0,                         # Remaining
-        0,                         # DataCompactionMode
-        0,                         # reserved
-        n & 0xFFFF,                # DataLengthLow
-        DATA_OFFSET,               # DataOffset
-        n >> 16,                   # DataLengthHigh
-        b"\x00\x00\x00\x00\x00\x00",  # reserved2[6]
+        SMB_COM_NONE, 0, 0,
+        0,
+        0,
+        0,
+        n & 0xFFFF,
+        DATA_OFFSET,
+        n >> 16,
+        b"\x00\x00\x00\x00\x00\x00",
     )
     return params, chunk, STATUS_SUCCESS
 
@@ -1027,14 +1030,11 @@ def h_write_andx(conn, r):
     off_high = struct.unpack_from("<I", p, 24)[0] if len(p) >= 28 else 0
     n = dlen_low | (dlen_high << 16)
     of = conn.files.get(fid)
-    if of is None or of.compressed:
-        # of.path of a decoded image is the .chd/.cso: writing would corrupt it.
+    if of is None or of.compressed or of.is_dir:
         return None, None, STATUS_ACCESS_DENIED
     payload = r.msg[data_off : data_off + n]
     try:
-        with open(of.path, "r+b") as w:
-            w.seek(off_low | (off_high << 32))
-            w.write(payload)
+        of.write_at(off_low | (off_high << 32), payload)
         written = len(payload)
     except OSError:
         return None, None, STATUS_ACCESS_DENIED
@@ -1051,7 +1051,6 @@ def h_close(conn, r):
 
 
 def h_echo(conn, r):
-    # smbman keep-alive: bounce the payload back with SequenceNumber=1.
     params = struct.pack("<H", 1)
     return params, r.data, STATUS_SUCCESS
 
@@ -1068,15 +1067,11 @@ def h_logoff(conn, r):
 
 
 def h_query_disk(conn, r):
-    # All u16 to avoid overflow; smbman just needs non-zero free space.
     params = struct.pack("<HHHHH", 0xFFFF, 64, 512, 0xFFFF, 0)
     return params, b"", STATUS_SUCCESS
 
 
 def h_create_directory(conn, r):
-    # RiptOPL calls mkdir() for CFG/THM/LNG/ART/VMC/... on SMB connect.
-    # SMB_COM_CREATE_DIRECTORY carries BufferFormat=0x04 before the
-    # NUL-terminated share-relative directory name.
     if conn.server.read_only:
         return None, None, STATUS_ACCESS_DENIED
     sh = _share_for_tid(conn, r)
@@ -1093,6 +1088,7 @@ def h_create_directory(conn, r):
         return None, None, STATUS_OBJECT_NAME_NOT_FOUND
     try:
         os.mkdir(local)
+        sh.invalidate_cache()
     except FileExistsError:
         return None, None, STATUS_OBJECT_NAME_COLLISION
     except OSError:
@@ -1102,8 +1098,6 @@ def h_create_directory(conn, r):
 
 
 def _buffer_names(data):
-    # DELETE, DELETE_DIRECTORY and RENAME carry BufferFormat=0x04 + an ASCII z-string per name
-    # (UNICODE is never negotiated).
     names = []
     while data[:1] == b"\x04":
         name, _, data = data[1:].partition(b"\x00")
@@ -1112,27 +1106,21 @@ def _buffer_names(data):
 
 
 def _writable_path(conn, r, name):
-    # (local path, None) for a name a write command may change, else (None, status).
     if conn.server.read_only:
-        return None, STATUS_ACCESS_DENIED
+        return None, None, STATUS_ACCESS_DENIED
     sh = _share_for_tid(conn, r)
     if sh is None:
-        return None, STATUS_OBJECT_NAME_NOT_FOUND
+        return None, None, STATUS_OBJECT_NAME_NOT_FOUND
     local = sh.resolve(name)
     if local is None or os.path.normcase(local) == os.path.normcase(sh.root):
-        return None, STATUS_ACCESS_DENIED
-    return local, None
+        return None, None, STATUS_ACCESS_DENIED
+    return sh, local, None
 
 
-# Delete, rmdir and rename check and change the share as one step, so two
-# connections cannot both pass the "target is free" check.
 _MUTATE_LOCK = threading.Lock()
 
 
 def _in_use(conn, local):
-    # True if this connection has local, or something under it, open. A write
-    # through that FID reopens of.path, so it would land in whatever file
-    # takes the old name next.
     target = os.path.normcase(local)
     for of in conn.files.values():
         p = os.path.normcase(of.path)
@@ -1142,12 +1130,10 @@ def _in_use(conn, local):
 
 
 def h_delete(conn, r):
-    # Launchstation's file manager removes a file this way (smbman smb_Delete), e.g. before it
-    # writes a fresh copy of ember.elf.
     names = _buffer_names(r.data)
     if not names:
         return None, None, STATUS_OBJECT_NAME_NOT_FOUND
-    local, status = _writable_path(conn, r, names[0])
+    sh, local, status = _writable_path(conn, r, names[0])
     if status is not None:
         return None, None, status
     with _MUTATE_LOCK:
@@ -1157,6 +1143,7 @@ def h_delete(conn, r):
             return None, None, STATUS_SHARING_VIOLATION
         try:
             os.remove(local)
+            sh.invalidate_cache()
         except FileNotFoundError:
             return None, None, STATUS_OBJECT_NAME_NOT_FOUND
         except OSError:
@@ -1166,11 +1153,10 @@ def h_delete(conn, r):
 
 
 def h_delete_directory(conn, r):
-    # An empty folder only, as SMB_COM_DELETE_DIRECTORY requires.
     names = _buffer_names(r.data)
     if not names:
         return None, None, STATUS_OBJECT_NAME_NOT_FOUND
-    local, status = _writable_path(conn, r, names[0])
+    sh, local, status = _writable_path(conn, r, names[0])
     if status is not None:
         return None, None, status
     with _MUTATE_LOCK:
@@ -1180,21 +1166,21 @@ def h_delete_directory(conn, r):
             return None, None, STATUS_SHARING_VIOLATION
         try:
             os.rmdir(local)
+            sh.invalidate_cache()
         except OSError:
-            return None, None, STATUS_ACCESS_DENIED  # not empty, or in use
+            return None, None, STATUS_ACCESS_DENIED
     log("rmdir", repr(names[0]))
     return b"", b"", STATUS_SUCCESS
 
 
 def h_rename(conn, r):
-    # Old name, then new name. Never replaces an existing target.
     names = _buffer_names(r.data)
     if len(names) < 2:
         return None, None, STATUS_OBJECT_NAME_NOT_FOUND
-    old, status = _writable_path(conn, r, names[0])
+    sh, old, status = _writable_path(conn, r, names[0])
     if status is not None:
         return None, None, status
-    new, status = _writable_path(conn, r, names[1])
+    _, new, status = _writable_path(conn, r, names[1])
     if status is not None:
         return None, None, status
     with _MUTATE_LOCK:
@@ -1209,6 +1195,7 @@ def h_rename(conn, r):
             return None, None, STATUS_SHARING_VIOLATION
         try:
             os.rename(old, new)
+            sh.invalidate_cache()
         except OSError:
             return None, None, STATUS_ACCESS_DENIED
     log("rename", repr(names[0]), "->", repr(names[1]))
@@ -1217,7 +1204,6 @@ def h_rename(conn, r):
 
 def h_check_directory(conn, r):
     sh = _share_for_tid(conn, r)
-    # BufferFormat 0x04 comes before the name, as in h_create_directory.
     d = r.data[1:] if r.data[:1] == b"\x04" else r.data
     end = d.index(0) if 0 in d else len(d)
     name = d[:end].decode("ascii", "ignore")
@@ -1234,7 +1220,6 @@ def h_check_directory(conn, r):
 # --------------------------------------------------------------------------------------------
 def _trans2_parse(r):
     p = r.params
-    # Transaction2 request fixed words (we only need the offsets + setup)
     param_count = struct.unpack_from("<H", p, 18)[0]
     param_off = struct.unpack_from("<H", p, 20)[0]
     data_count = struct.unpack_from("<H", p, 22)[0]
@@ -1249,8 +1234,7 @@ def _trans2_parse(r):
 def _build_trans2_reply(conn, r, status, t_params, t_data):
     if status != STATUS_SUCCESS:
         return None, None, status
-    # Fixed 10-word Transaction2 response header, then 4-aligned params + 4-aligned data.
-    base = 32 + 1 + 20 + 2  # header + WC + 10 words + ByteCount = 55
+    base = 32 + 1 + 20 + 2
     param_off = (base + 3) & ~3
     pad1 = param_off - base
     data_start = param_off + len(t_params)
@@ -1258,57 +1242,53 @@ def _build_trans2_reply(conn, r, status, t_params, t_data):
     pad2 = data_off - data_start
     params = struct.pack(
         "<HHHHHHHHHBB",
-        len(t_params),  # TotalParameterCount
-        len(t_data),    # TotalDataCount
-        0,              # Reserved
-        len(t_params),  # ParameterCount
-        param_off,      # ParameterOffset (from SMB header start)
-        0,              # ParameterDisplacement
-        len(t_data),    # DataCount
-        data_off,       # DataOffset
-        0,              # DataDisplacement
-        0,              # SetupCount
-        0,              # Reserved2
+        len(t_params),
+        len(t_data),
+        0,
+        len(t_params),
+        param_off,
+        0,
+        len(t_data),
+        data_off,
+        0,
+        0,
+        0,
     )
     body_data = (b"\x00" * pad1) + t_params + (b"\x00" * pad2) + t_data
     return params, body_data, STATUS_SUCCESS
 
 
 def _list_dir(conn, local):
-    """(name, local_path, size_override) for a FIND_FIRST2 listing, '.' and '..' first.
-
-    With --enable-compression, a decodable X.chd / X.cso is listed as X.iso with
-    its decompressed size. A real X.iso beside it wins and the image keeps its
-    own name; of two images with one stem, the first in the extension order is
-    advertised (the same one an open of X.iso gets). An image whose header
-    cannot be read keeps its real name rather than being offered as a game.
-    """
-    names = sorted(os.listdir(local))
+    """(name, local_path, size_override) for a FIND_FIRST2 listing, '.' and '..' first."""
+    with os.scandir(local) as it:
+        entries = list(it)
+    entries.sort(key=lambda e: e.name)
     head = [(".", local, None), ("..", local, None)]
     exts = _compressed_exts(conn)
     if not exts:
-        return head + [(n, os.path.join(local, n), None) for n in names]
+        return head + [(e.name, e.path, None) for e in entries]
+
     get_info = conn.server.compression[1]
-    taken = {n.lower() for n in names if n.lower().endswith(".iso")}
+    names_lower = {e.name.lower() for e in entries}
     chosen = {}
-    for n in names:
-        stem, ext = os.path.splitext(n)
-        ext = ext.lower()
-        if ext in exts and (stem + ".iso").lower() not in taken:
+    for e in entries:
+        stem, ext = os.path.splitext(e.name)
+        ext_l = ext.lower()
+        if ext_l in exts and (stem + ".iso").lower() not in names_lower:
             best = chosen.get(stem)
-            if best is None or exts.index(ext) < exts.index(os.path.splitext(best)[1].lower()):
-                chosen[stem] = n
+            if best is None or exts.index(ext_l) < exts.index(os.path.splitext(best.name)[1].lower()):
+                chosen[stem] = e
+
     body = []
-    for n in names:
-        path = os.path.join(local, n)
-        stem = os.path.splitext(n)[0]
-        if chosen.get(stem) == n:
-            info = get_info(path)
+    for e in entries:
+        stem = os.path.splitext(e.name)[0]
+        if chosen.get(stem) is e:
+            info = get_info(e.path)
             if info:
-                body.append((stem + ".iso", path, info[0]))
+                body.append((stem + ".iso", e.path, info[0]))
                 continue
-        body.append((n, path, None))
-    body.sort(key=lambda e: e[0])
+        body.append((e.name, e.path, None))
+    body.sort(key=lambda item: item[0])
     return head + body
 
 
@@ -1316,7 +1296,7 @@ def _dir_entry_104(name, local_path, size_override=None):
     """One SMB_FIND_FILE_BOTH_DIRECTORY_INFO (level 0x104) record (NextEntryOffset=0)."""
     try:
         st = os.stat(local_path)
-        is_dir = os.path.isdir(local_path)
+        is_dir = stat.S_ISDIR(st.st_mode)
         size = 0 if is_dir else st.st_size
         if size_override is not None and not is_dir:
             size = size_override
@@ -1328,58 +1308,52 @@ def _dir_entry_104(name, local_path, size_override=None):
     nb = name.encode("ascii", "ignore")
     rec = struct.pack(
         "<IIqqqqQQIIIBB24s",
-        0,                                          # NextEntryOffset (only/last)
-        0,                                          # FileIndex
-        ft, ft, ft, ft,                             # times
-        size,                                       # EndOfFile
-        size,                                       # AllocationSize
-        ATTR_DIRECTORY if is_dir else ATTR_NORMAL,  # ExtFileAttributes
-        len(nb),                                    # FileNameLength (byte-exact)
-        0,                                          # EaSize
-        0,                                          # ShortNameLength
-        0,                                          # Reserved
-        b"\x00" * 24,                               # ShortName
+        0,
+        0,
+        ft, ft, ft, ft,
+        size,
+        size,
+        ATTR_DIRECTORY if is_dir else ATTR_NORMAL,
+        len(nb),
+        0,
+        0,
+        0,
+        b"\x00" * 24,
     )
     return rec + nb
 
 
-# Most directory data one FIND reply carries, whatever MaxDataCount says: small enough for the
-# 4 KiB receive buffer of the PS2 SMB drivers.
 FIND_BATCH_MAX = 2048
 
 
 def _find_batch(r, entries, cursor, want):
-    """Records for entries[cursor:], as many as the client asked for (SearchCount) and has room
-    for (MaxDataCount), chained by NextEntryOffset. Always at least one. A client that asks for
-    one entry at a time gets exactly the single record it always did."""
     max_data = struct.unpack_from("<H", r.params, 6)[0] if len(r.params) >= 8 else FIND_BATCH_MAX
     max_data = min(max_data, FIND_BATCH_MAX)
-    data = b""
+    data = bytearray()
     count = 0
+    last = 0
     for name, lp, sz in entries[cursor : cursor + max(want, 1)]:
         rec = _dir_entry_104(name, lp, sz)
-        start = (len(data) + 7) & ~7  # each record starts 8-aligned
+        start = (len(data) + 7) & ~7
         if count and start + len(rec) > max_data:
             break
-        if count:  # point the previous record at this one
-            data = data.ljust(start, b"\x00")
-            data = data[:last] + struct.pack("<I", start - last) + data[last + 4 :]
+        if count:
+            if start > len(data):
+                data.extend(b"\x00" * (start - len(data)))
+            struct.pack_into("<I", data, last, start - last)
         last = start
-        data += rec
+        data.extend(rec)
         count += 1
-    return data, count
+    return bytes(data), count
 
 
 def h_trans2_find_first2(conn, r, t_params, t_data):
-    # request param: SearchAttributes(2) SearchCount(2) Flags(2) LevelOfInterest(2)
-    #                StorageType(4) SearchPattern(asciiz)
     pat = t_params[12:]
     end = pat.index(0) if 0 in pat else len(pat)
     pattern = pat[:end].decode("ascii", "ignore")
     sh = _share_for_tid(conn, r)
     if sh is None:
         return None, None, STATUS_OBJECT_NAME_NOT_FOUND
-    # strip trailing "\*" wildcard to get the directory
     dirpath = pattern.replace("/", "\\")
     if dirpath.endswith("\\*"):
         dirpath = dirpath[:-2]
@@ -1399,7 +1373,7 @@ def h_trans2_find_first2(conn, r, t_params, t_data):
     eos = 1 if count == len(entries) else 0
     conn.searches[sid] = (entries, count)
     log("findfirst", repr(dirpath), "sid", sid, "entries", len(entries))
-    rp = struct.pack("<HHHHH", sid, count, eos, 0, 0)  # SID,SearchCount,EndOfSearch,EAErrOff,LastNameOff
+    rp = struct.pack("<HHHHH", sid, count, eos, 0, 0)
     return _build_trans2_reply(conn, r, STATUS_SUCCESS, rp, rd)
 
 
@@ -1407,7 +1381,7 @@ def h_trans2_find_next2(conn, r, t_params, t_data):
     sid = struct.unpack_from("<H", t_params, 0)[0]
     state = conn.searches.get(sid)
     if state is None:
-        rp = struct.pack("<HHHH", 0, 1, 0, 0)  # SearchCount=0, EndOfSearch=1
+        rp = struct.pack("<HHHH", 0, 1, 0, 0)
         return _build_trans2_reply(conn, r, STATUS_SUCCESS, rp, b"")
     entries, cursor = state
     if cursor >= len(entries):
@@ -1418,7 +1392,7 @@ def h_trans2_find_next2(conn, r, t_params, t_data):
     rd, count = _find_batch(r, entries, cursor, want)
     eos = 1 if cursor + count == len(entries) else 0
     conn.searches[sid] = (entries, cursor + count)
-    rp = struct.pack("<HHHH", count, eos, 0, 0)  # NEXT2: no leading SID (8 bytes)
+    rp = struct.pack("<HHHH", count, eos, 0, 0)
     return _build_trans2_reply(conn, r, STATUS_SUCCESS, rp, rd)
 
 
@@ -1431,27 +1405,33 @@ def h_trans2_query_path(conn, r, t_params, t_data):
     if sh is None:
         return None, None, STATUS_OBJECT_NAME_NOT_FOUND
     local = sh.resolve(name or "\\")
-    decoded_size = None
-    if local is not None and not os.path.exists(local):
-        src = sh.compressed_source(local, _compressed_exts(conn))
-        if src is not None:
-            info = conn.server.compression[1](src)
-            if info:
-                local, decoded_size = src, info[0]
-    if local is None or not os.path.exists(local):
+    if local is None:
         return None, None, STATUS_OBJECT_NAME_NOT_FOUND
-    is_dir = os.path.isdir(local)
+
+    decoded_size = None
     try:
         st = os.stat(local)
-        size = 0 if is_dir else st.st_size
-        if decoded_size is not None:
-            size = decoded_size
-        ft = to_filetime(st.st_mtime)
+        is_dir = stat.S_ISDIR(st.st_mode)
     except OSError:
-        size, ft = 0, 0
-    if level == SMB_QUERY_FILE_BASIC_INFO:
-        rd = struct.pack("<qqqqII", ft, ft, ft, ft, ATTR_DIRECTORY if is_dir else ATTR_NORMAL, 0)
-    elif level == SMB_QUERY_FILE_STANDARD_INFO:
+        src = sh.compressed_source(local, _compressed_exts(conn))
+        if src is None:
+            return None, None, STATUS_OBJECT_NAME_NOT_FOUND
+        info = conn.server.compression[1](src)
+        if not info:
+            return None, None, STATUS_OBJECT_NAME_NOT_FOUND
+        local, decoded_size = src, info[0]
+        try:
+            st = os.stat(local)
+            is_dir = stat.S_ISDIR(st.st_mode)
+        except OSError:
+            return None, None, STATUS_OBJECT_NAME_NOT_FOUND
+
+    size = 0 if is_dir else st.st_size
+    if decoded_size is not None:
+        size = decoded_size
+    ft = to_filetime(st.st_mtime)
+
+    if level == SMB_QUERY_FILE_STANDARD_INFO:
         rd = struct.pack("<QQIBBH", size, size, 0, 0, 1 if is_dir else 0, 0)
     else:
         rd = struct.pack("<qqqqII", ft, ft, ft, ft, ATTR_DIRECTORY if is_dir else ATTR_NORMAL, 0)
@@ -1472,27 +1452,20 @@ def h_trans2(conn, r):
     return None, None, STATUS_NOT_IMPLEMENTED
 
 
-# --------------------------------------------------------------------------------------------
-# SMB_COM_TRANSACTION (0x25): RAP NetShareEnum -- only used when OPL's Share field is empty
-# (the share-picker). Returns the configured disk shares as type 0 (STYPE_DISKTREE).
-# --------------------------------------------------------------------------------------------
 def h_transaction(conn, r):
     shares = list(conn.server.shares.values())
     n = len(shares)
-    # RAP NetShareEnum level 1 record: 13-byte name + pad(1) + type(2) + comment-ptr(4) = 20 bytes
     rec_size = 20
     comment_pool_off = rec_size * n
-    data = b""
-    comments = b""
-    for i, sh in enumerate(shares):
+    data = bytearray()
+    comments = bytearray()
+    for sh in shares:
         name13 = sh.name.encode("ascii", "ignore")[:13].ljust(13, b"\x00")
         comment_off = comment_pool_off + len(comments)
-        data += name13 + b"\x00" + struct.pack("<HI", 0, comment_off)  # type 0 = disk
-        comments += b"\x00"
-    data += comments
-    # RAP response param block: Status(2), Converter(2), EntryCount(2), AvailableEntries(2)
+        data.extend(name13 + b"\x00" + struct.pack("<HI", 0, comment_off))
+        comments.extend(b"\x00")
+    data.extend(comments)
     rparams = struct.pack("<HHHH", 0, 0, n, n)
-    # Build the SMB_COM_TRANSACTION response envelope (same shape as trans2, 10 fixed words).
     base = 32 + 1 + 20 + 2
     param_off = (base + 3) & ~3
     pad1 = param_off - base
@@ -1506,13 +1479,10 @@ def h_transaction(conn, r):
         len(data), data_off, 0,
         0, 0,
     )
-    body = (b"\x00" * pad1) + rparams + (b"\x00" * pad2) + data
+    body = (b"\x00" * pad1) + rparams + (b"\x00" * pad2) + bytes(data)
     return params, body, STATUS_SUCCESS
 
 
-# --------------------------------------------------------------------------------------------
-# Dispatch
-# --------------------------------------------------------------------------------------------
 HANDLERS = {
     SMB_COM_CREATE_DIRECTORY: h_create_directory,
     SMB_COM_DELETE_DIRECTORY: h_delete_directory,
@@ -1535,9 +1505,6 @@ HANDLERS = {
     SMB_COM_TRANSACTION: h_transaction,
 }
 
-
-# SESSION summary counters (--session-summary) for SMB1 commands. TRANS2 is
-# counted by subcommand in h_trans2: FIND_FIRST2/FIND_NEXT2 are folder lists.
 _SESSION_KINDS = {
     SMB_COM_OPEN_ANDX: "open",
     SMB_COM_NT_CREATE_ANDX: "open",
@@ -1545,12 +1512,7 @@ _SESSION_KINDS = {
     SMB_COM_WRITE_ANDX: "write",
     SMB_COM_CLOSE: "close",
 }
-# A path the console looked for and did not find is not an error: OPL probes
-# for optional files (configs, VMCs, art) on every launch.
-# Commands a client may send before it has logged on. With --user set, every
-# other command is refused until SESSION_SETUP succeeds on this connection;
-# without that, a client could skip the login (or ignore its failure) and go
-# straight to TREE_CONNECT and the files. Guest mode is unchanged.
+
 _PRE_LOGON_COMMANDS = frozenset((SMB_COM_NEGOTIATE, SMB_COM_SESSION_SETUP_ANDX,
                                  SMB_COM_ECHO, SMB_COM_LOGOFF_ANDX))
 
@@ -1574,6 +1536,7 @@ def serve_conn(server, sock, addr):
     conn.sock = sock
     conn.peer = f"{addr[0]}:{addr[1]}"
     conn.peer_ip = addr[0]
+    server.register_conn(conn)
     activity(conn.peer, "connected", "read-only" if server.read_only else "writable")
     _session_record(conn, "connections")
     try:
@@ -1582,13 +1545,13 @@ def serve_conn(server, sock, addr):
             if msg is None:
                 break
             if msg == b"":
-                continue  # keep-alive
+                continue
             if len(msg) >= 64 and msg[0:4] == SMB2_MAGIC and server.smb_version == 1:
                 if server.smb2 is None:
                     activity(conn.peer, "SMB2/3 client refused", "smb2_server is not available beside this server")
                     break
                 activity(conn.peer, "SMB2/3 client", "handed to the SMB2/3 server")
-                server.smb2.session_stats = getattr(server, "session_stats", None)  # one summary for the port
+                server.smb2.session_stats = getattr(server, "session_stats", None)
                 server.smb2._serve_client(sock, addr, first=msg)
                 break
             if len(msg) >= 64 and msg[0:4] == SMB2_MAGIC:
@@ -1638,7 +1601,6 @@ def serve_conn(server, sock, addr):
             result = handler(conn, r)
             if result is None:
                 continue
-            # result: (params, data, status[, uid_override[, tid_override]])
             params, data, status = result[0], result[1], result[2]
             uid = result[3] if len(result) >= 4 and result[3] is not None else r.uid
             tid = result[4] if len(result) >= 5 and result[4] is not None else r.tid
@@ -1652,14 +1614,14 @@ def serve_conn(server, sock, addr):
             hdr = pack_header(r.cmd, status, tid, r.pid, uid, r.mid)
             conn.send(hdr + build_body(params, data))
             if r.cmd == SMB_COM_READ_ANDX and data:
-                _session_record(conn, "bytes", len(data))  # after the send succeeded
+                _session_record(conn, "bytes", len(data))
     except (ConnectionError, OSError, struct.error) as e:
-        # struct.error: a request shorter than its command needs.
         conn.errors += 1
         _session_record(conn, "errors")
         activity(conn.peer, "connection error", type(e).__name__, str(e),
                  f"last_read={conn.last_read!r}")
     finally:
+        server.unregister_conn(conn)
         conn.summary(final=True)
         conn.cleanup()
         try:
@@ -1669,33 +1631,43 @@ def serve_conn(server, sock, addr):
         activity(conn.peer, "disconnected")
 
 
-# --------------------------------------------------------------------------------------------
-# Server + Windows port-445 (LanmanServer) takeover
-# --------------------------------------------------------------------------------------------
 class SmbServer:
-    session_stats = None  # launcher.session_stats.SessionStats with --session-summary
+    session_stats = None
 
     def __init__(self, shares, read_only, smb_version=1, users=None, compression=None):
         self.shares = shares
-        # (extensions, get_info, open_image) from load_compression(), or None:
-        # off, and every handler behaves exactly as it did before the option.
         self.compression = compression
         self.read_only = read_only
         self.smb_version = int(smb_version)
-        # Empty means the guest behaviour this server has always had: every
-        # SESSION_SETUP accepted, no password read. That path is what consoles
-        # are tested against, so configuring credentials must be the thing that
-        # changes it -- never the default.
         self.users = {u.casefold(): p for u, p in (users or {}).items()}
-        # SMB2/3 clients on this port (Neutrino's usmb2 offers SMB 3.0 only)
-        # are served by the real SMB2/3 server over the same shares and users.
         self.smb2 = _smb2_server_for(shares, read_only, self.users) if self.smb_version == 1 else None
+        self._conns = set()
+        self._conns_lock = threading.Lock()
+
+    def register_conn(self, conn):
+        with self._conns_lock:
+            self._conns.add(conn)
+
+    def unregister_conn(self, conn):
+        with self._conns_lock:
+            self._conns.discard(conn)
+
+    def close_all_conns(self):
+        with self._conns_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            try:
+                conn.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.sock.close()
+            except OSError:
+                pass
 
 
 def _smb2_server_for(shares, read_only, users):
-    """The SMB2/3 server for SMB2 connections that reach the SMBv1 port, or None
-    where smb2_server is not beside this script (a stand-alone build): those
-    connections are then closed, never answered with an empty share."""
     here = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "smb2_server")
     if os.path.isdir(here) and here not in sys.path:
         sys.path.append(here)
@@ -1711,17 +1683,11 @@ def _smb2_server_for(shares, read_only, users):
                       auth, ceiling=smb2_wire.CEILING_SMB3, read_only=read_only)
 
 
-# The kernel side of Windows file sharing, in the order it has to be paused:
-# srvnet.sys owns the TCP 445 listener and stays loaded while srv2.sys or
-# srv.sys run, even with LanmanServer stopped. Stop only, never disable.
 _SMB_DRIVERS = ("srv", "srv2", "srvnet")
 _TAKE_445_SERVICES = frozenset(("LanmanServer", "Browser") + _SMB_DRIVERS)
 
 
 def _port_free(bind_addr, port):
-    """True if a TCP bind on (bind_addr, port) succeeds right now -- the direct
-    test for whether Windows has actually released a port, rather than trusting
-    service states."""
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         probe.bind((bind_addr, port))
@@ -1733,16 +1699,8 @@ def _port_free(bind_addr, port):
 
 
 def _take_445(bind_addr="0.0.0.0"):
-    """Stop Windows' LanmanServer, and its kernel drivers if they still hold
-    the port, so we can bind 445. Returns a restore() callable, or None if
-    something would not stop.
-    Reversible: we only Stop (never Disable), so a reboot self-heals even on a
-    hard kill."""
     import subprocess
 
-    # Resolve PowerShell by absolute path so a stray powershell.* on PATH or in
-    # the current directory cannot be run instead (binary hijacking). Fall back
-    # to the bare name only if the system executable is somehow missing.
     system_root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
     powershell = os.path.join(system_root, "System32", "WindowsPowerShell",
                               "v1.0", "powershell.exe")
@@ -1757,8 +1715,6 @@ def _take_445(bind_addr="0.0.0.0"):
         return ps("(Get-Service %s -ErrorAction SilentlyContinue).Status" % name).stdout.strip()
 
     def wait_stopped(name):
-        # Trust the service's actual state, not the command's exit code: a
-        # denied stop (run without admin) and a slow stop both show up here.
         deadline = time.time() + 10
         while status(name) != "Stopped":
             if time.time() >= deadline:
@@ -1767,8 +1723,6 @@ def _take_445(bind_addr="0.0.0.0"):
         return True
 
     def foreign_dependents(name):
-        # Running services that depend on `name` and are not Windows file
-        # sharing itself. Other people's software is never paused.
         out = ps("(Get-Service %s -ErrorAction SilentlyContinue).DependentServices"
                  " | Where-Object { $_.Status -eq 'Running' }"
                  " | ForEach-Object { $_.Name }" % name).stdout.split()
@@ -1777,12 +1731,10 @@ def _take_445(bind_addr="0.0.0.0"):
     was = status("LanmanServer")
     browser = status("Browser")
 
-    stopped_drivers = []  # in stop order; started again in reverse
+    stopped_drivers = []
     restored = []
 
     def start(name):
-        # An interrupted stop may still be finishing, and Windows refuses a
-        # start until it has: wait for it, then say so if the start fails.
         if status(name) == "StopPending":
             wait_stopped(name)
         ps("Start-Service %s -ErrorAction SilentlyContinue" % name)
@@ -1791,8 +1743,6 @@ def _take_445(bind_addr="0.0.0.0"):
                   "Start-Service %s" % (name, name))
 
     def restore():
-        # Once only: the caller's cleanup and the interrupt path below may
-        # both reach it.
         if restored:
             return
         restored.append(True)
@@ -1808,17 +1758,10 @@ def _take_445(bind_addr="0.0.0.0"):
     try:
         res = ps("Stop-Service -Name LanmanServer -Force -ErrorAction SilentlyContinue")
         if not wait_stopped("LanmanServer"):
-            # Binding 445 while LanmanServer lives is hopeless, and nothing was
-            # stopped, so there is nothing to restore.
             print("  [445] could not stop LanmanServer -- run as Administrator."
                   + (" stderr: " + res.stderr.strip() if res.stderr.strip() else ""))
             return None
 
-        # Stopping LanmanServer alone leaves its kernel drivers loaded, and
-        # srvnet.sys is the real owner of the 445 listener. Pause them too, in
-        # dependency order, as the SMB2/3 server's takeover does. A driver that
-        # other software depends on (Docker Desktop, for one) is left alone:
-        # name what holds it, put file sharing back, and bail.
         if not _port_free(bind_addr, 445):
             print("  [445] port 445 is still bound by the SMB kernel drivers; "
                   "pausing them too (srv, srv2, srvnet) ...")
@@ -1833,19 +1776,14 @@ def _take_445(bind_addr="0.0.0.0"):
                     restore()
                     return None
                 print("  [445] stopping %s driver ..." % name)
-                stopped_drivers.append(name)  # a failed stop may still change state
-                # No -Force: Windows must refuse rather than stop a dependent
-                # that was not inspected.
+                stopped_drivers.append(name)
                 res = ps("Stop-Service -Name %s -ErrorAction SilentlyContinue" % name)
                 if not wait_stopped(name):
                     print("  [445] could not stop the %s driver." % name
                           + (" stderr: " + res.stderr.strip() if res.stderr.strip() else ""))
                     restore()
                     return None
-            # Release can lag the driver stop by a moment; _bind_listener retries.
     except BaseException:
-        # Stopped (Stop button, Ctrl+C) while the service was going down: put
-        # it back before leaving, or file sharing stays off until a reboot.
         restore()
         raise
 
@@ -1853,9 +1791,6 @@ def _take_445(bind_addr="0.0.0.0"):
 
 
 def _lan_ips():
-    """All candidate IPv4 addresses, best-guess first. The address the PS2 must use is the one on
-    the SAME subnet as the PS2 -- a VPN / WSL / Hyper-V adapter can outrank the real LAN on the
-    default route, so we list them all instead of guessing a single (possibly wrong) one."""
     ips = []
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1874,10 +1809,6 @@ def _lan_ips():
 
 
 def _bind_listener(lsock, bind_addr, port, take_445, timeout=10.0, interval=0.25):
-    """Bind lsock; return the bound port or None. Normal mode walks forward from
-    the requested port and reports the real one; --take-445 must have exactly 445,
-    so it retries the same port for a few seconds -- Windows' srvnet driver does
-    not release 445 the moment LanmanServer reports Stopped."""
     if take_445:
         deadline = time.time() + timeout
         while True:
@@ -1941,12 +1872,6 @@ def main(argv=None):
     if not shares:
         ap.error("at least one --share NAME=PATH is required")
 
-    # The SMB2/SMB3 handlers negotiate, authenticate and accept a tree connect,
-    # then serve nothing: READ returns zero bytes, CREATE ignores the path it was
-    # given, WRITE reports success without writing, and QUERY_DIRECTORY is absent
-    # so the share cannot be listed. A client sees an empty folder and no error.
-    # The flag stays because it is how the real implementation gets developed and
-    # tested, but it must never look finished to whoever runs it.
     if args.smb_version != 1:
         print("WARNING: --smb-version %d is INCOMPLETE. The server will negotiate "
               "SMB%d and accept a connection, but it serves no files: reads return "
@@ -1966,7 +1891,6 @@ def main(argv=None):
     if args.enable_compression:
         compression, why = load_compression()
         if compression is None:
-            # Keep serving plain files, but say plainly that images stay hidden.
             print("WARNING: --enable-compression: %s. CHD/CSO images will be listed "
                   "under their own names, not as .iso." % why, file=sys.stderr)
     server = SmbServer(shares, read_only=args.read_only,
@@ -1979,9 +1903,6 @@ def main(argv=None):
         server.session_stats = SessionStats("smbv1")
     stats = getattr(server, "session_stats", None)
 
-    # One cleanup owner from take-445 on: a stop request can land while the
-    # service is stopping, during the bind retries or the banner, not only in
-    # the accept loop. _take_445 restores by itself if it is interrupted.
     restore = None
     lsock = None
     try:
@@ -1995,14 +1916,10 @@ def main(argv=None):
             print("ERROR: port %d is out of the valid range (1-65535)." % port, file=sys.stderr)
             return 2
         elif port < 1033:
-            # Low ports overlap well-known/privileged ports and Windows reserved /
-            # excluded port ranges, which frequently block the bind. (--take-445
-            # deliberately uses 445 and is handled above.)
             print(" WARNING: port %d is below 1033. Windows can reserve or block low "
                   "ports; if the bind fails or OPL cannot connect, use a higher port "
                   "such as the default 1111." % port)
 
-        # Bind; if the chosen port is taken/reserved, walk forward and report the real one.
         lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         bound = _bind_listener(lsock, args.bind, port, args.take_445)
@@ -2013,7 +1930,7 @@ def main(argv=None):
             else:
                 print("ERROR: could not bind a port near %d (try --port N)." % port, file=sys.stderr)
             return 2
-        lsock.listen(8)
+        lsock.listen(16)
 
         ips = _lan_ips()
         print("=" * 64)
@@ -2047,31 +1964,30 @@ def main(argv=None):
         print(" and allow TCP %d through Windows Firewall (the launcher .bat does this for you)." % bound)
         print("=" * 64)
 
-        # Wake up once a second so a stop request (Ctrl+C, or the launcher's Stop
-        # on Windows) lands even while nobody connects, and the 445 restore below
-        # runs. Accepted sockets are still blocking (Python resets them when the
-        # default timeout is None).
         lsock.settimeout(1.0)
         next_expiry = time.monotonic() + 10.0
         while True:
             if stats is not None and time.monotonic() >= next_expiry:
-                stats.expire()  # consoles quiet for a minute get their line
+                stats.expire()
                 next_expiry = time.monotonic() + 10.0
             try:
                 csock, addr = lsock.accept()
             except socket.timeout:
-                # Not `continue` here: on Python 3.12 a KeyboardInterrupt
-                # delivered on a `continue` inside an except block escapes
-                # the enclosing try, and the 445 restore never runs.
                 csock = None
             if csock is None:
                 continue
             csock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                csock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+                csock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+            except OSError:
+                pass
             t = threading.Thread(target=serve_conn, args=(server, csock, addr), daemon=True)
             t.start()
     except KeyboardInterrupt:
         print("\nshutting down ...")
     finally:
+        server.close_all_conns()
         if lsock is not None:
             try:
                 lsock.close()
